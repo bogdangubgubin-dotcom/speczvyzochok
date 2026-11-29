@@ -1155,23 +1155,54 @@
             } else if (name) alert("Название канала должно начинаться с #");
         }
 
-        function uploadAvatar() {
-            const file = document.getElementById('avatar-input').files[0];
-            if (!file) return;
-            const img = new Image();
-            const reader = new FileReader();
-            reader.onload = function(e) {
-                img.src = e.target.result;
-                img.onload = function() {
-                    const canvas = document.createElement('canvas');
-                    const ctx = canvas.getContext('2d');
-                    canvas.width = 200; canvas.height = 200;
-                    ctx.drawImage(img, 0, 0, 200, 200);
-                    const compressedB64 = canvas.toDataURL('image/jpeg', 0.8);
-                    socket.emit('update_avatar', { user: currentUser, avatar: compressedB64 });
-                };
-            };
-            reader.readAsDataURL(file);
+        async function uploadAvatar() {
+            const input = document.getElementById('avatar-input');
+            const file = input.files && input.files[0];
+            if (!file || !currentUser) return;
+
+            try {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                canvas.width = 200;
+                canvas.height = 200;
+
+                if (window.createImageBitmap) {
+                    const bitmap = await createImageBitmap(file);
+                    const side = Math.min(bitmap.width, bitmap.height);
+                    const sx = (bitmap.width - side) / 2;
+                    const sy = (bitmap.height - side) / 2;
+                    ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, 200, 200);
+                } else {
+                    await new Promise((resolve, reject) => {
+                        const reader = new FileReader();
+                        reader.onload = (e) => {
+                            const img = new Image();
+                            img.onload = () => {
+                                const side = Math.min(img.width, img.height);
+                                const sx = (img.width - side) / 2;
+                                const sy = (img.height - side) / 2;
+                                ctx.drawImage(img, sx, sy, side, side, 0, 0, 200, 200);
+                                resolve();
+                            };
+                            img.onerror = reject;
+                            img.src = e.target.result;
+                        };
+                        reader.onerror = reject;
+                        reader.readAsDataURL(file);
+                    });
+                }
+
+                const compressedB64 = canvas.toDataURL('image/jpeg', 0.8);
+                userAvatarsMap[currentUser] = compressedB64;
+                setAvatarElement(document.getElementById('my-avatar'), currentUser);
+                setAvatarElement(document.getElementById('profile-big-avatar'), currentUser);
+
+                socket.emit('update_avatar', { user: currentUser, avatar: compressedB64 });
+            } catch (err) {
+                alert('Не удалось обработать фото. Попробуйте JPG или PNG.');
+            } finally {
+                input.value = '';
+            }
         }
 
         socket.on('avatar_updated', (data) => {
@@ -1215,6 +1246,17 @@
             if (data.pinned_msg) showPinnedMsg(data.pinned_msg);
             else document.getElementById('pinned-bar').style.display = 'none';
             socket.emit('mark_read', { user: currentUser, target: currentTarget });
+        });
+
+        socket.on('msg_id_confirmed', (data) => {
+            const msg = allLoadedMessages[data.temp_id];
+            if (msg) {
+                msg.id = data.real_id;
+                delete allLoadedMessages[data.temp_id];
+                allLoadedMessages[data.real_id] = msg;
+                const elem = document.getElementById('msg-elem-' + data.temp_id);
+                if (elem) elem.id = 'msg-elem-' + data.real_id;
+            }
         });
 
         function showPinnedMsg(txt) {
