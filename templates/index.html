@@ -1589,6 +1589,8 @@
             }
         }
 
+        let chatHistoryCache = {};
+
         function switchChat(target) {
             currentTarget = target;
             unreadCounts[target] = 0;
@@ -1599,14 +1601,35 @@
             document.getElementById('group-call-btn').style.display = (target !== currentUser) ? 'inline-flex' : 'none';
             document.getElementById('user-last-seen').innerText = '';
             updateGroupHeaderVisual(target);
-            document.getElementById('messages').innerHTML = '';
             closeSidebar();
+
+            const box = document.getElementById('messages');
+            box.innerHTML = '';
+            allLoadedMessages = {};
+            if (chatHistoryCache[target]) {
+                const cached = chatHistoryCache[target];
+                cached.messages.forEach(msg => appendMessage(msg));
+                if (cached.pinned_msg) showPinnedMsg(cached.pinned_msg);
+                else document.getElementById('pinned-bar').style.display = 'none';
+            } else {
+                box.innerHTML = '<div style="text-align:center; color:var(--text-muted); font-size:13px; margin-top:20px;">Загрузка сообщений...</div>';
+            }
+
+            if (!isGroup && target !== currentUser && userProfilesMap[target]) {
+                const u = userProfilesMap[target];
+                const regObj = regionLabels[u.region || 'auto'] || regionLabels.auto;
+                const regStr = regObj[currentLang] || regObj.ru;
+                document.getElementById('user-last-seen').innerText = u.online
+                    ? (currentLang === 'en' ? `🟢 Online • ${regStr}` : `🟢 В сети • ${regStr}`)
+                    : ((currentLang === 'en' ? 'Last seen: ' : 'Был(а): ') + (u.last_seen ? new Date(u.last_seen * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'recently') + ` • ${regStr}`);
+            }
+
             socket.emit('load_history', { user: currentUser, target: currentTarget });
-            socket.emit('get_users');
             socket.emit('update_current_chat', { user: currentUser, active_chat: currentTarget });
         }
 
         socket.on('history_loaded', (data) => {
+            chatHistoryCache[currentTarget] = data;
             document.getElementById('messages').innerHTML = '';
             allLoadedMessages = {};
             data.messages.forEach(msg => appendMessage(msg));
@@ -2108,6 +2131,13 @@
                     socket.emit('get_users');
                 }
             }
+            const chatCacheKey = data.target.startsWith('#') ? data.target : (data.sender === currentUser ? data.target : data.sender);
+            if (chatHistoryCache[chatCacheKey] && !data.is_temp) {
+                chatHistoryCache[chatCacheKey].messages.push(data);
+                if (chatHistoryCache[chatCacheKey].messages.length > 25) {
+                    chatHistoryCache[chatCacheKey].messages.shift();
+                }
+            }
             if (data.target === currentTarget || data.sender === currentTarget || (data.target.startsWith('#') && data.target === currentTarget)) {
                 appendMessage(data);
                 socket.emit('mark_read', { user: currentUser, target: currentTarget });
@@ -2303,6 +2333,9 @@
         socket.on('msg_deleted', (data) => {
             const elem = document.getElementById('msg-elem-' + data.msg_id);
             if (elem) elem.remove();
+            for (const key in chatHistoryCache) {
+                chatHistoryCache[key].messages = chatHistoryCache[key].messages.filter(m => m.id !== data.msg_id);
+            }
         });
 
         function searchMessages() {
