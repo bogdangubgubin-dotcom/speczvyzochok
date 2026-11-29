@@ -343,7 +343,8 @@
             <header>
                 <div class="header-left">
                     <button class="toggle-btn" onclick="event.stopPropagation(); toggleSidebar();">☰</button>
-                    <div class="header-title-box">
+                    <div id="header-group-avatar" class="avatar" style="width:34px; height:34px; font-size:14px; display:none; cursor:pointer;" onclick="openHeaderInfo()">#</div>
+                    <div class="header-title-box" style="cursor:pointer;" onclick="openHeaderInfo()">
                         <h3 id="chat-title" style="font-size:15.5px; font-weight:700;">#general</h3>
                         <div id="user-last-seen" style="font-size:11px; color:var(--text-muted);"></div>
                         <div id="typing-indicator" style="font-size:11px; color:var(--accent-bright); height:13px;"></div>
@@ -473,6 +474,70 @@
         </div>
     </div>
 
+    <!-- СОЗДАНИЕ ГРУППЫ (КАК В TELEGRAM) -->
+    <div id="create-group-modal" class="modal-overlay">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>👥 Новая группа</h3>
+                <button onclick="closeCreateGroupModal()" style="width:auto; padding:4px 10px; background:var(--panel-bg); margin:0;">✕</button>
+            </div>
+            <div class="modal-body">
+                <input type="text" id="new-group-name" placeholder="Название группы (например: Команда)">
+                <input type="text" id="new-group-desc" placeholder="Описание группы (необязательно)">
+                <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-top:4px;">Выберите участников:</div>
+                <div id="create-group-members-list" style="display:flex; flex-direction:column; gap:6px; max-height:190px; overflow-y:auto;"></div>
+                <button onclick="submitCreateGroup()" style="background:var(--accent-bright);">✅ Создать группу</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ИНФО И НАСТРОЙКИ ГРУППЫ (КАК В TELEGRAM) -->
+    <div id="group-info-modal" class="modal-overlay">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>👥 Информация о группе</h3>
+                <button onclick="closeGroupInfoModal()" style="width:auto; padding:4px 10px; background:var(--panel-bg); margin:0;">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="avatar-upload-box">
+                    <div id="group-big-avatar" class="big-avatar" onclick="openLightbox(this.style.backgroundImage)">#</div>
+                    <label id="group-avatar-label" style="background:var(--panel-elevated); padding:6px 12px; border-radius:10px; font-size:12px; font-weight:600; cursor:pointer; display:none;">
+                        📷 Сменить фото группы
+                        <input type="file" id="group-avatar-input" accept="image/*" style="display:none;" onchange="uploadGroupAvatar()">
+                    </label>
+                </div>
+
+                <div id="group-view-section" style="text-align:center;">
+                    <h3 id="group-info-title">#general</h3>
+                    <p id="group-info-desc" style="font-size:13px; color:var(--text-muted); margin:4px 0 8px 0;"></p>
+                </div>
+
+                <div id="group-edit-section" style="display:none; flex-direction:column; gap:6px; background:var(--panel-elevated); padding:10px; border-radius:12px;">
+                    <label style="font-size:11px; color:var(--text-muted); font-weight:700;">НАСТРОЙКИ ГРУППЫ</label>
+                    <input type="text" id="group-edit-name" placeholder="Название группы">
+                    <input type="text" id="group-edit-desc" placeholder="Описание группы">
+                    <button onclick="saveGroupSettings()" style="background:#2e7d32; margin-top:2px; padding:9px;">💾 Сохранить изменения</button>
+                </div>
+
+                <div id="group-add-member-box" style="display:none; gap:6px; align-items:center; margin-top:4px;">
+                    <select id="group-add-user-select" style="flex:1; padding:9px; border-radius:10px; border:1px solid var(--panel-border); background:var(--panel-elevated); color:var(--text-color); font-size:13px;"></select>
+                    <button onclick="addSelectedMemberToGroup()" style="width:auto; padding:9px 14px; margin:0; background:var(--accent-bright);">+ Добавить</button>
+                </div>
+
+                <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-top:6px;">
+                    Участники (<span id="group-members-count">0</span>):
+                </div>
+                <div id="group-members-list" style="display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto;"></div>
+
+                <div style="display:flex; gap:8px; margin-top:6px;">
+                    <button id="group-join-btn" onclick="joinCurrentGroup()" style="background:var(--accent-bright); display:none;">➕ Вступить в группу</button>
+                    <button id="group-leave-btn" onclick="leaveCurrentGroup()" style="background:var(--panel-elevated); color:#ff5555; display:none;">🚪 Выйти из группы</button>
+                    <button id="group-delete-btn" onclick="deleteCurrentGroup()" style="background:#e53935; display:none;">🗑️ Удалить группу</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- МОДАЛЬНОЕ ОКНО ПРОФИЛЯ -->
     <div id="profile-modal" class="modal-overlay">
         <div class="modal-box">
@@ -483,10 +548,11 @@
             <div class="modal-body">
                 <div class="avatar-upload-box">
                     <div id="profile-big-avatar" class="big-avatar" onclick="openLightbox(this.style.backgroundImage)">?</div>
-                    <label style="background:var(--panel-elevated); padding:7px 14px; border-radius:10px; font-size:12px; font-weight:600; cursor:pointer;" data-i18n="btn_change_avatar">
-                        📷 Изменить аватарку
+                    <label style="background:var(--panel-elevated); padding:7px 14px; border-radius:10px; font-size:12px; font-weight:600; cursor:pointer;">
+                        <span data-i18n="btn_change_avatar">📷 Изменить аватарку</span>
                         <input type="file" id="avatar-input" accept="image/*" style="display:none;" onchange="uploadAvatar()">
                     </label>
+                    <div id="avatar-upload-status" style="font-size:12px; color:var(--accent-bright); min-height:16px;"></div>
                 </div>
 
                 <div class="region-select-box">
@@ -1148,58 +1214,87 @@
             }
         });
 
-        function createChannelPrompt() {
-            const name = prompt("Введите имя нового канала (начиная с #):");
-            if (name && name.startsWith('#')) {
-                socket.emit('create_channel', { name: name, creator: currentUser });
-            } else if (name) alert("Название канала должно начинаться с #");
+        let channelsMap = {};
+        let currentGroupInfo = null;
+        let pendingGroupAvatar = null;
+
+        function compressImageFile(file, size = 180, quality = 0.78) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => {
+                    const img = new Image();
+                    img.onload = () => {
+                        try {
+                            const canvas = document.createElement('canvas');
+                            const ctx = canvas.getContext('2d');
+                            canvas.width = size;
+                            canvas.height = size;
+                            const side = Math.min(img.width, img.height);
+                            const sx = (img.width - side) / 2;
+                            const sy = (img.height - side) / 2;
+                            ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+                            resolve(canvas.toDataURL('image/jpeg', quality));
+                        } catch (err) {
+                            reject(err);
+                        }
+                    };
+                    img.onerror = () => reject(new Error('Image decode failed'));
+                    img.src = e.target.result;
+                };
+                reader.onerror = () => reject(new Error('FileReader failed'));
+                reader.readAsDataURL(file);
+            });
         }
 
         async function uploadAvatar() {
             const input = document.getElementById('avatar-input');
+            const statusEl = document.getElementById('avatar-upload-status');
             const file = input.files && input.files[0];
             if (!file || !currentUser) return;
 
+            if (statusEl) {
+                statusEl.style.color = 'var(--accent-bright)';
+                statusEl.innerText = '⏳ Обработка и загрузка...';
+            }
+
             try {
-                const canvas = document.createElement('canvas');
-                const ctx = canvas.getContext('2d');
-                canvas.width = 200;
-                canvas.height = 200;
-
-                if (window.createImageBitmap) {
-                    const bitmap = await createImageBitmap(file);
-                    const side = Math.min(bitmap.width, bitmap.height);
-                    const sx = (bitmap.width - side) / 2;
-                    const sy = (bitmap.height - side) / 2;
-                    ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, 200, 200);
-                } else {
-                    await new Promise((resolve, reject) => {
-                        const reader = new FileReader();
-                        reader.onload = (e) => {
-                            const img = new Image();
-                            img.onload = () => {
-                                const side = Math.min(img.width, img.height);
-                                const sx = (img.width - side) / 2;
-                                const sy = (img.height - side) / 2;
-                                ctx.drawImage(img, sx, sy, side, side, 0, 0, 200, 200);
-                                resolve();
-                            };
-                            img.onerror = reject;
-                            img.src = e.target.result;
-                        };
-                        reader.onerror = reject;
-                        reader.readAsDataURL(file);
-                    });
-                }
-
-                const compressedB64 = canvas.toDataURL('image/jpeg', 0.8);
+                const compressedB64 = await compressImageFile(file, 180, 0.78);
                 userAvatarsMap[currentUser] = compressedB64;
                 setAvatarElement(document.getElementById('my-avatar'), currentUser);
                 setAvatarElement(document.getElementById('profile-big-avatar'), currentUser);
 
-                socket.emit('update_avatar', { user: currentUser, avatar: compressedB64 });
+                let savedViaHttp = false;
+                try {
+                    const resp = await fetch('/upload_avatar', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ user: currentUser, avatar: compressedB64 })
+                    });
+                    const res = await resp.json();
+                    if (res.status === 'ok') {
+                        savedViaHttp = true;
+                        if (res.avatar) {
+                            userAvatarsMap[currentUser] = res.avatar;
+                            setAvatarElement(document.getElementById('my-avatar'), currentUser);
+                            setAvatarElement(document.getElementById('profile-big-avatar'), currentUser);
+                        }
+                    }
+                } catch (e) {}
+
+                if (!savedViaHttp) {
+                    socket.emit('update_avatar', { user: currentUser, avatar: compressedB64 });
+                }
+
+                if (statusEl) {
+                    statusEl.style.color = '#4dcd5e';
+                    statusEl.innerText = '✅ Аватарка обновлена!';
+                    setTimeout(() => { if (statusEl) statusEl.innerText = ''; }, 3000);
+                }
             } catch (err) {
-                alert('Не удалось обработать фото. Попробуйте JPG или PNG.');
+                if (statusEl) {
+                    statusEl.style.color = '#ff5555';
+                    statusEl.innerText = '❌ Ошибка формата фото (выберите JPG или PNG)';
+                }
             } finally {
                 input.value = '';
             }
@@ -1214,6 +1309,250 @@
             socket.emit('get_users');
         });
 
+        function createChannelPrompt() {
+            document.getElementById('new-group-name').value = '';
+            document.getElementById('new-group-desc').value = '';
+            const box = document.getElementById('create-group-members-list');
+            box.innerHTML = '';
+            const allUsers = Object.keys(userProfilesMap).filter(u => u !== currentUser);
+            if (allUsers.length === 0) {
+                box.innerHTML = '<div style="font-size:12px; color:var(--text-muted);">Пока нет других пользователей — вы сможете добавить их позже.</div>';
+            } else {
+                allUsers.forEach(u => {
+                    const row = document.createElement('label');
+                    row.style.cssText = 'display:flex; align-items:center; gap:8px; padding:7px 10px; background:var(--panel-elevated); border-radius:10px; cursor:pointer; font-size:13.5px;';
+                    row.innerHTML = `<input type="checkbox" value="${escapeHtml(u)}" style="width:16px; height:16px;"> <span>@${escapeHtml(u)}</span>`;
+                    box.appendChild(row);
+                });
+            }
+            document.getElementById('create-group-modal').style.display = 'flex';
+        }
+
+        function closeCreateGroupModal() {
+            document.getElementById('create-group-modal').style.display = 'none';
+        }
+
+        function submitCreateGroup() {
+            let name = document.getElementById('new-group-name').value.trim();
+            const desc = document.getElementById('new-group-desc').value.trim();
+            if (!name) {
+                alert('Введите название группы!');
+                return;
+            }
+            if (!name.startsWith('#')) name = '#' + name;
+            const selected = [];
+            document.querySelectorAll('#create-group-members-list input[type="checkbox"]:checked').forEach(cb => {
+                selected.push(cb.value);
+            });
+            socket.emit('create_channel', {
+                name: name,
+                creator: currentUser,
+                description: desc,
+                members: selected
+            });
+            closeCreateGroupModal();
+            setTimeout(() => switchChat(name), 250);
+        }
+
+        function openHeaderInfo() {
+            if (currentTarget.startsWith('#')) {
+                openGroupInfoModal(currentTarget);
+            } else if (currentTarget !== currentUser) {
+                openUserInfoModal(currentTarget);
+            }
+        }
+
+        function openGroupInfoModal(groupName) {
+            pendingGroupAvatar = null;
+            document.getElementById('group-info-modal').style.display = 'flex';
+            socket.emit('get_group_info', { name: groupName });
+        }
+
+        function closeGroupInfoModal() {
+            document.getElementById('group-info-modal').style.display = 'none';
+            pendingGroupAvatar = null;
+        }
+
+        async function uploadGroupAvatar() {
+            const input = document.getElementById('group-avatar-input');
+            const file = input.files && input.files[0];
+            if (!file) return;
+            try {
+                const compressed = await compressImageFile(file, 180, 0.78);
+                pendingGroupAvatar = compressed;
+                const bigAv = document.getElementById('group-big-avatar');
+                bigAv.style.backgroundImage = `url('${compressed}')`;
+                bigAv.innerText = '';
+            } catch (e) {
+                alert('Не удалось обработать фото группы');
+            } finally {
+                input.value = '';
+            }
+        }
+
+        socket.on('group_info_data', (g) => {
+            currentGroupInfo = g;
+            const bigAv = document.getElementById('group-big-avatar');
+            if (g.avatar && g.avatar.length > 10) {
+                bigAv.style.backgroundImage = `url('${g.avatar}')`;
+                bigAv.innerText = '';
+            } else {
+                bigAv.style.backgroundImage = 'none';
+                bigAv.style.backgroundColor = getAvatarColor(g.name);
+                bigAv.innerText = g.name.replace('#', '').charAt(0).toUpperCase() || '#';
+            }
+
+            document.getElementById('group-info-title').innerText = g.name;
+            document.getElementById('group-info-desc').innerText = g.description || (g.name === '#general' ? 'Общий чат всех участников' : 'Нет описания');
+
+            const isCreator = (g.creator === currentUser || currentUser === 'totr');
+            const isMod = (g.mods || []).includes(currentUser);
+            const canManage = isCreator || isMod || (g.creator === 'system' && currentUser === 'totr');
+            const isMember = (g.members || []).includes(currentUser) || g.name === '#general';
+
+            document.getElementById('group-avatar-label').style.display = canManage ? 'inline-block' : 'none';
+            document.getElementById('group-edit-section').style.display = canManage ? 'flex' : 'none';
+            document.getElementById('group-edit-name').value = g.name;
+            document.getElementById('group-edit-name').disabled = (g.name === '#general');
+            document.getElementById('group-edit-desc').value = g.description || '';
+
+            const addBox = document.getElementById('group-add-member-box');
+            const addSel = document.getElementById('group-add-user-select');
+            const nonMembers = Object.keys(userProfilesMap).filter(u => !(g.members || []).includes(u));
+            if (canManage && g.name !== '#general' && nonMembers.length > 0) {
+                addBox.style.display = 'flex';
+                addSel.innerHTML = nonMembers.map(u => `<option value="${escapeHtml(u)}">@${escapeHtml(u)}</option>`).join('');
+            } else {
+                addBox.style.display = 'none';
+            }
+
+            const membersList = document.getElementById('group-members-list');
+            const members = g.members || [];
+            document.getElementById('group-members-count').innerText = members.length;
+            membersList.innerHTML = '';
+
+            members.forEach(m => {
+                const prof = userProfilesMap[m] || {};
+                const row = document.createElement('div');
+                row.className = 'admin-user-row';
+
+                let badge = '';
+                if (m === g.creator) badge = '<span style="font-size:11px; color:#ffb300; font-weight:700;">👑 Создатель</span>';
+                else if ((g.mods || []).includes(m)) badge = '<span style="font-size:11px; color:var(--accent-bright); font-weight:700;">🛡️ Админ</span>';
+
+                const onlineDot = prof.online ? '<span class="status-dot online"></span>' : '<span class="status-dot offline"></span>';
+                const safeM = escapeHtml(m);
+
+                let btns = '';
+                if (g.name !== '#general' && m !== g.creator) {
+                    if (isCreator) {
+                        const isMMod = (g.mods || []).includes(m);
+                        btns += `<button onclick="groupMemberAction('${safeM}', 'toggle_mod')" style="width:auto; padding:3px 7px; font-size:11px; margin:0; background:var(--panel-bg);">${isMMod ? 'Снять адм.' : 'Админ'}</button>`;
+                    }
+                    if (canManage) {
+                        btns += `<button onclick="groupMemberAction('${safeM}', 'remove')" style="width:auto; padding:3px 7px; font-size:11px; margin:0; background:#e53935;">Кик</button>`;
+                    }
+                }
+
+                const avSpan = document.createElement('div');
+                avSpan.className = 'avatar';
+                avSpan.style.cssText = 'width:28px; height:28px; font-size:12px;';
+                setAvatarElement(avSpan, m);
+
+                const leftWrap = document.createElement('div');
+                leftWrap.style.cssText = 'display:flex; align-items:center; gap:8px; cursor:pointer;';
+                leftWrap.onclick = () => { closeGroupInfoModal(); openUserInfoModal(m); };
+                leftWrap.appendChild(avSpan);
+                leftWrap.insertAdjacentHTML('beforeend', `<span><b>${safeM}</b>${onlineDot} ${badge}</span>`);
+
+                row.appendChild(leftWrap);
+                if (btns) {
+                    row.insertAdjacentHTML('beforeend', `<div style="display:flex; gap:4px;">${btns}</div>`);
+                }
+                membersList.appendChild(row);
+            });
+
+            document.getElementById('group-join-btn').style.display = (!isMember && g.name !== '#general') ? 'inline-block' : 'none';
+            document.getElementById('group-leave-btn').style.display = (isMember && !isCreator && g.name !== '#general') ? 'inline-block' : 'none';
+            document.getElementById('group-delete-btn').style.display = (isCreator && g.name !== '#general') ? 'inline-block' : 'none';
+        });
+
+        function saveGroupSettings() {
+            if (!currentGroupInfo) return;
+            const newName = document.getElementById('group-edit-name').value.trim();
+            const desc = document.getElementById('group-edit-desc').value.trim();
+            socket.emit('update_group_settings', {
+                old_name: currentGroupInfo.name,
+                new_name: newName || currentGroupInfo.name,
+                description: desc,
+                avatar: pendingGroupAvatar,
+                user: currentUser
+            });
+            pendingGroupAvatar = null;
+        }
+
+        function addSelectedMemberToGroup() {
+            if (!currentGroupInfo) return;
+            const sel = document.getElementById('group-add-user-select');
+            if (!sel || !sel.value) return;
+            groupMemberAction(sel.value, 'add');
+        }
+
+        function groupMemberAction(targetUser, action) {
+            if (!currentGroupInfo) return;
+            socket.emit('group_member_action', {
+                group_name: currentGroupInfo.name,
+                actor: currentUser,
+                target_user: targetUser,
+                action: action
+            });
+        }
+
+        function joinCurrentGroup() {
+            if (!currentGroupInfo) return;
+            socket.emit('group_member_action', {
+                group_name: currentGroupInfo.name,
+                actor: currentUser,
+                target_user: currentUser,
+                action: 'join'
+            });
+        }
+
+        function leaveCurrentGroup() {
+            if (!currentGroupInfo) return;
+            socket.emit('group_member_action', {
+                group_name: currentGroupInfo.name,
+                actor: currentUser,
+                target_user: currentUser,
+                action: 'leave'
+            });
+            closeGroupInfoModal();
+            switchChat('#general');
+        }
+
+        function deleteCurrentGroup() {
+            if (!currentGroupInfo) return;
+            if (confirm(`Удалить группу ${currentGroupInfo.name} и всю её переписку?`)) {
+                socket.emit('delete_group', { group_name: currentGroupInfo.name, actor: currentUser });
+                closeGroupInfoModal();
+            }
+        }
+
+        socket.on('group_updated', (data) => {
+            if (currentTarget === data.old_name && data.new_name !== data.old_name) {
+                switchChat(data.new_name);
+            }
+            if (document.getElementById('group-info-modal').style.display === 'flex' && currentGroupInfo && currentGroupInfo.name === data.old_name) {
+                socket.emit('get_group_info', { name: data.new_name });
+            }
+        });
+
+        socket.on('group_deleted', (data) => {
+            if (currentTarget === data.group_name) {
+                switchChat('#general');
+            }
+        });
+
         function toggleSidebar() {
             document.getElementById('sidebar').classList.toggle('open');
             document.getElementById('sidebar-overlay').classList.toggle('active');
@@ -1221,6 +1560,33 @@
         function closeSidebar() {
             document.getElementById('sidebar').classList.remove('open');
             document.getElementById('sidebar-overlay').classList.remove('active');
+        }
+
+        function updateGroupHeaderVisual(target) {
+            const gAv = document.getElementById('header-group-avatar');
+            const subEl = document.getElementById('user-last-seen');
+            if (!target.startsWith('#')) {
+                if (gAv) gAv.style.display = 'none';
+                return;
+            }
+            const g = channelsMap[target];
+            if (gAv) {
+                gAv.style.display = 'flex';
+                if (g && g.avatar && g.avatar.length > 10) {
+                    gAv.style.backgroundImage = `url('${g.avatar}')`;
+                    gAv.innerText = '';
+                } else {
+                    gAv.style.backgroundImage = 'none';
+                    gAv.style.backgroundColor = getAvatarColor(target);
+                    gAv.innerText = target.replace('#', '').charAt(0).toUpperCase() || '#';
+                }
+            }
+            if (subEl) {
+                const cnt = (g && g.members) ? g.members.length : 0;
+                subEl.innerText = target === '#general'
+                    ? (currentLang === 'en' ? 'Public group • Tap for info' : 'Общая группа • Нажмите для настроек')
+                    : (currentLang === 'en' ? `${cnt} members • Tap for settings` : `Участников: ${cnt} • Нажмите для настроек`);
+            }
         }
 
         function switchChat(target) {
@@ -1232,6 +1598,7 @@
             document.getElementById('call-btn').style.display = (!isGroup && target !== currentUser) ? 'inline-block' : 'none';
             document.getElementById('group-call-btn').style.display = (target !== currentUser) ? 'inline-flex' : 'none';
             document.getElementById('user-last-seen').innerText = '';
+            updateGroupHeaderVisual(target);
             document.getElementById('messages').innerHTML = '';
             closeSidebar();
             socket.emit('load_history', { user: currentUser, target: currentTarget });
@@ -1246,17 +1613,6 @@
             if (data.pinned_msg) showPinnedMsg(data.pinned_msg);
             else document.getElementById('pinned-bar').style.display = 'none';
             socket.emit('mark_read', { user: currentUser, target: currentTarget });
-        });
-
-        socket.on('msg_id_confirmed', (data) => {
-            const msg = allLoadedMessages[data.temp_id];
-            if (msg) {
-                msg.id = data.real_id;
-                delete allLoadedMessages[data.temp_id];
-                allLoadedMessages[data.real_id] = msg;
-                const elem = document.getElementById('msg-elem-' + data.temp_id);
-                if (elem) elem.id = 'msg-elem-' + data.real_id;
-            }
         });
 
         function showPinnedMsg(txt) {
@@ -1289,18 +1645,35 @@
         socket.on('channels_list', (data) => {
             const list = document.getElementById('channels-list');
             list.innerHTML = '';
+            channelsMap = {};
+            data.channels.forEach(ch => { channelsMap[ch.name] = ch; });
+            updateGroupHeaderVisual(currentTarget);
+
             const sorted = [...data.channels].sort((a,b) => pinnedChats.includes(b.name) - pinnedChats.includes(a.name));
             sorted.forEach(ch => {
                 const isPinned = pinnedChats.includes(ch.name);
                 const unread = unreadCounts[ch.name] || 0;
                 const div = document.createElement('div');
                 div.className = 'chat-item' + (ch.name === currentTarget ? ' active' : '') + (isPinned ? ' pinned-chat' : '');
+
+                const avDiv = document.createElement('div');
+                avDiv.className = 'avatar';
+                avDiv.style.cssText = 'width:32px; height:32px; font-size:13px;';
+                if (ch.avatar && ch.avatar.length > 10) {
+                    avDiv.style.backgroundImage = `url('${ch.avatar}')`;
+                    avDiv.innerText = '';
+                } else {
+                    avDiv.style.backgroundColor = getAvatarColor(ch.name);
+                    avDiv.innerText = ch.name.replace('#', '').charAt(0).toUpperCase() || '#';
+                }
+
                 const safeName = escapeHtml(ch.name);
-                div.innerHTML = `
-                    <span>${safeName}</span>
+                div.appendChild(avDiv);
+                div.insertAdjacentHTML('beforeend', `
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeName}</span>
                     ${unread > 0 ? `<span class="unread-badge">${unread}</span>` : ''}
-                    <button onclick="event.stopPropagation(); togglePinChat('${safeName}')" style="width:auto; background:transparent; padding:0; border:none; font-size:12px; margin-left:4px;">📌</button>
-                `;
+                    <button onclick="event.stopPropagation(); togglePinChat('${safeName}')" style="width:auto; background:transparent; padding:0; border:none; font-size:12px; margin-left:auto;">📌</button>
+                `);
                 div.onclick = () => switchChat(ch.name);
                 list.appendChild(div);
             });
