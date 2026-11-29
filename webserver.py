@@ -552,7 +552,7 @@ def on_disconnect():
                 cur.execute("UPDATE users SET last_seen = ? WHERE username = ?", (now, uname))
             conn.commit()
             conn.close()
-            on_get_users()
+            on_get_users(broadcast_all=True)
             break
 
     for room_id, users in list(call_rooms.items()):
@@ -616,7 +616,7 @@ def _complete_login(username, role, avatar, lang, region, token=None):
     if token:
         payload['token'] = token
     emit('auth_response', payload)
-    on_get_users()
+    on_get_users(broadcast_all=True)
 
 @socketio.on('login')
 def on_login(data):
@@ -1192,7 +1192,7 @@ def on_change_password(data):
     emit('pass_response', {'status': 'error', 'message': 'Неверный старый пароль!'})
 
 @socketio.on('get_users')
-def on_get_users():
+def on_get_users(broadcast_all=False):
     conn, db_type = get_db()
     cur = conn.cursor()
     cur.execute("SELECT username, role, last_seen, avatar, region, language FROM users")
@@ -1209,7 +1209,10 @@ def on_get_users():
         for r in cur.fetchall()
     ]
     conn.close()
-    emit('users_list', {'users': users}, broadcast=True)
+    if broadcast_all:
+        emit('users_list', {'users': users}, broadcast=True)
+    else:
+        emit('users_list', {'users': users})
 
 @socketio.on('user_typing')
 def on_user_typing(data):
@@ -1267,12 +1270,12 @@ def on_load_history(data):
         if db_type == 'postgres':
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 60
+                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 25
             """, (target,))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 60
+                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 25
             """, (target,))
     else:
         if db_type == 'postgres':
@@ -1280,14 +1283,14 @@ def on_load_history(data):
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 25
             """, (user, target, target, user))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 25
             """, (user, target, target, user))
 
     rows = list(reversed(cur.fetchall()))
