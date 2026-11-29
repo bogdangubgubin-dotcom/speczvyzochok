@@ -9,7 +9,6 @@ import base64
 import urllib.request
 import urllib.parse
 import psycopg2
-from psycopg2 import pool
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from pywebpush import webpush, WebPushException
@@ -36,48 +35,13 @@ VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
 VAPID_CLAIM_EMAIL = os.environ.get('VAPID_CLAIM_EMAIL', 'mailto:admin@example.com')
 CLOUDINARY_URL = os.environ.get('CLOUDINARY_URL', '')
 
-# --- ПУЛ ПОСТОЯННЫХ СОЕДИНЕНИЙ С БАЗОЙ ДАННЫХ ---
-
-pg_pool = None
-
-class PooledConn:
-    def __init__(self, p):
-        self._pool = p
-        self._conn = p.getconn()
-        try:
-            with self._conn.cursor() as c:
-                c.execute("SELECT 1")
-        except Exception:
-            try:
-                p.putconn(self._conn, close=True)
-            except Exception:
-                pass
-            self._conn = p.getconn()
-
-    def cursor(self):
-        return self._conn.cursor()
-
-    def commit(self):
-        return self._conn.commit()
-
-    def rollback(self):
-        return self._conn.rollback()
-
-    def close(self):
-        if self._conn:
-            try:
-                self._pool.putconn(self._conn)
-            except Exception:
-                pass
-            self._conn = None
+# --- БАЗА ДАННЫХ ---
 
 def get_db():
-    global pg_pool
     if DATABASE_URL:
-        if pg_pool is None:
-            url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-            pg_pool = pool.ThreadedConnectionPool(1, 10, dsn=url, sslmode='require')
-        return PooledConn(pg_pool), 'postgres'
+        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+        conn = psycopg2.connect(url, sslmode='require')
+        return conn, 'postgres'
     else:
         BASE_DIR = os.path.dirname(os.path.abspath(__file__))
         DB_PATH = os.path.join(BASE_DIR, "messenger.db")
@@ -128,10 +92,24 @@ def init_db():
                 creator VARCHAR(255) NOT NULL,
                 mods TEXT DEFAULT '',
                 banned TEXT DEFAULT '',
-                pinned_msg TEXT DEFAULT ''
+                pinned_msg TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                avatar TEXT DEFAULT '',
+                members TEXT DEFAULT '[]'
             );
         """)
-        cur.execute("INSERT INTO channels (name, creator) VALUES ('#general', 'system') ON CONFLICT (name) DO NOTHING;")
+        conn.commit()
+        for col_sql in [
+            "ALTER TABLE channels ADD COLUMN description TEXT DEFAULT '';",
+            "ALTER TABLE channels ADD COLUMN avatar TEXT DEFAULT '';",
+            "ALTER TABLE channels ADD COLUMN members TEXT DEFAULT '[]';"
+        ]:
+            try:
+                cur.execute(col_sql)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+        cur.execute("INSERT INTO channels (name, creator, members) VALUES ('#general', 'system', '[]') ON CONFLICT (name) DO NOTHING;")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS messages (
@@ -198,10 +176,22 @@ def init_db():
                 creator TEXT NOT NULL,
                 mods TEXT DEFAULT '',
                 banned TEXT DEFAULT '',
-                pinned_msg TEXT DEFAULT ''
+                pinned_msg TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                avatar TEXT DEFAULT '',
+                members TEXT DEFAULT '[]'
             )
         """)
-        cur.execute("INSERT OR IGNORE INTO channels (name, creator) VALUES ('#general', 'system')")
+        for col_sql in [
+            "ALTER TABLE channels ADD COLUMN description TEXT DEFAULT ''",
+            "ALTER TABLE channels ADD COLUMN avatar TEXT DEFAULT ''",
+            "ALTER TABLE channels ADD COLUMN members TEXT DEFAULT '[]'"
+        ]:
+            try:
+                cur.execute(col_sql)
+            except Exception:
+                pass
+        cur.execute("INSERT OR IGNORE INTO channels (name, creator, members) VALUES ('#general', 'system', '[]')")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS messages (
@@ -409,7 +399,7 @@ def send_web_push(username, title, body):
         except Exception as e:
             print("Push Error:", e)
 
-# --- ОБЛАЧНАЯ ЗАГРУЗКА МЕДИА (CLOUDINARY) ---
+# --- ОБЛАЧНАЯ ЗАГРУЗКА МЕДИА (CLOUDINARY ЕСЛИ ЗАДАН) ---
 
 def upload_to_cloudinary(data_uri, resource_type="auto"):
     if not CLOUDINARY_URL or not CLOUDINARY_URL.startswith("cloudinary://"):
@@ -450,22 +440,35 @@ def upload_media_route():
         return jsonify({'status': 'ok', 'url': cloud_url})
     return jsonify({'status': 'fallback'})
 
+@app.route('/upload_avatar', methods=['POST'])
+def upload_avatar_route():
+    data = request.get_json(silent=True) or {}
+    user = (data.get('user') or '').strip()
+    avatar = data.get('avatar') or ''
+    if not user or not avatar:
+        return jsonify({'status': 'error', 'message': 'Пустые данные'}), 400
+    try:
+        cloud_url = upload_to_cloudinary(avatar, "image") if CLOUDINARY_URL else None
+        final_avatar = cloud_url if cloud_url else avatar
+        conn, db_type = get_db()
+        cur = conn.cursor()
+        if db_type == 'postgres':
+            cur.execute("UPDATE users SET avatar = %s WHERE username = %s", (final_avatar, user))
+        else:
+            cur.execute("UPDATE users SET avatar = ? WHERE username = ?", (final_avatar, user))
+        conn.commit()
+        conn.close()
+        socketio.emit('avatar_updated', {'user': user, 'avatar': final_avatar})
+        return jsonify({'status': 'ok', 'avatar': final_avatar})
+    except Exception as e:
+        print("Upload avatar HTTP error:", e)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
 # --- HTTP МАРШРУТЫ ---
 
 @app.route('/')
 def index():
     return render_template('index.html', vapid_public_key=VAPID_PUBLIC_KEY)
-
-@app.route('/ping')
-def ping():
-    try:
-        conn, _ = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT 1")
-        conn.close()
-    except Exception:
-        pass
-    return "OK", 200
 
 @app.route('/manifest.json')
 def serve_manifest():
@@ -549,7 +552,7 @@ def on_disconnect():
                 cur.execute("UPDATE users SET last_seen = ? WHERE username = ?", (now, uname))
             conn.commit()
             conn.close()
-            on_get_users(broadcast_all=True)
+            on_get_users()
             break
 
     for room_id, users in list(call_rooms.items()):
@@ -596,6 +599,12 @@ def _complete_login(username, role, avatar, lang, region, token=None):
     user_active_chats[username] = '#general'
     join_room(username)
     join_room('#general')
+    try:
+        for ch in get_all_channels():
+            if ch['name'] == '#general' or username in ch['members'] or ch['creator'] == username:
+                join_room(ch['name'])
+    except Exception:
+        pass
     payload = {
         'status': 'ok',
         'username': username,
@@ -607,7 +616,7 @@ def _complete_login(username, role, avatar, lang, region, token=None):
     if token:
         payload['token'] = token
     emit('auth_response', payload)
-    on_get_users(broadcast_all=True)
+    on_get_users()
 
 @socketio.on('login')
 def on_login(data):
@@ -713,7 +722,7 @@ def on_change_language(data):
     conn.commit()
     conn.close()
     emit('language_changed', {'language': lang})
-    on_get_users(broadcast_all=True)
+    on_get_users()
 
 @socketio.on('change_region')
 def on_change_region(data):
@@ -729,7 +738,7 @@ def on_change_region(data):
         cur.execute("UPDATE users SET region = ? WHERE username = ?", (region, user))
     conn.commit()
     conn.close()
-    on_get_users(broadcast_all=True)
+    on_get_users()
 
 # --- WEBRTC ЗВОНКИ ---
 
@@ -774,7 +783,7 @@ def on_call_start(data):
     room_id = data.get('roomId', f"call_{min(caller, target)}_{max(caller, target)}")
 
     push_title = f"📹 Входящий видеозвонок от {caller}" if is_video else f"📞 Входящий звонок от {caller}"
-    socketio.start_background_task(send_web_push, target, push_title, "Нажмите, чтобы ответить на звонок")
+    send_web_push(target, push_title, "Нажмите, чтобы ответить на звонок")
 
     call_payload = {
         'caller': caller,
@@ -832,38 +841,254 @@ def on_call_end(data):
     if caller:
         emit('call_ended', data, room=caller)
 
-# --- КАНАЛЫ И ПОЛЬЗОВАТЕЛИ ---
+# --- ГРУППЫ / КАНАЛЫ И ПОЛЬЗОВАТЕЛИ ---
 
-@socketio.on('create_channel')
-def on_create_channel(data):
-    ch_name = data['name'].strip()
-    creator = data['creator']
-    conn, db_type = get_db()
-    cur = conn.cursor()
+def _parse_json_list(val):
+    if not val:
+        return []
     try:
-        if db_type == 'postgres':
-            cur.execute("INSERT INTO channels (name, creator) VALUES (%s, %s)", (ch_name, creator))
-        else:
-            cur.execute("INSERT INTO channels (name, creator) VALUES (?, ?)", (ch_name, creator))
-        conn.commit()
-        join_room(ch_name)
+        res = json.loads(val)
+        return res if isinstance(res, list) else []
     except Exception:
-        pass
-    finally:
-        conn.close()
-    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+        return [x.strip() for x in str(val).split(',') if x.strip()]
 
 def get_all_channels():
     conn, db_type = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT name FROM channels")
-    chs = [{'name': r[0]} for r in cur.fetchall()]
+    cur.execute("SELECT name, creator, description, avatar, members, mods, pinned_msg FROM channels ORDER BY id ASC")
+    chs = []
+    for r in cur.fetchall():
+        members = _parse_json_list(r[4])
+        if r[1] and r[1] != 'system' and r[1] not in members:
+            members.insert(0, r[1])
+        chs.append({
+            'name': r[0],
+            'creator': r[1] or 'system',
+            'description': r[2] or '',
+            'avatar': r[3] or '',
+            'members': members,
+            'mods': _parse_json_list(r[5]),
+            'pinned_msg': r[6] or ''
+        })
     conn.close()
     return chs
+
+@socketio.on('create_channel')
+def on_create_channel(data):
+    ch_name = data.get('name', '').strip()
+    if not ch_name:
+        return
+    if not ch_name.startswith('#'):
+        ch_name = '#' + ch_name
+    creator = data.get('creator', '')
+    desc = data.get('description', '').strip()
+    init_members = data.get('members') or []
+    if creator and creator not in init_members:
+        init_members.insert(0, creator)
+    members_json = json.dumps(init_members, ensure_ascii=False)
+
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    try:
+        if db_type == 'postgres':
+            cur.execute(
+                "INSERT INTO channels (name, creator, description, members) VALUES (%s, %s, %s, %s)",
+                (ch_name, creator, desc, members_json)
+            )
+        else:
+            cur.execute(
+                "INSERT INTO channels (name, creator, description, members) VALUES (?, ?, ?, ?)",
+                (ch_name, creator, desc, members_json)
+            )
+        conn.commit()
+        join_room(ch_name)
+    except Exception as e:
+        print("create_channel error:", e)
+    finally:
+        conn.close()
+    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
 
 @socketio.on('get_channels')
 def on_get_channels():
     emit('channels_list', {'channels': get_all_channels()})
+
+@socketio.on('get_group_info')
+def on_get_group_info(data):
+    name = data.get('name', '')
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT name, creator, description, avatar, members, mods, pinned_msg FROM channels WHERE name = %s", (name,))
+    else:
+        cur.execute("SELECT name, creator, description, avatar, members, mods, pinned_msg FROM channels WHERE name = ?", (name,))
+    r = cur.fetchone()
+    if r:
+        members = _parse_json_list(r[4])
+        if r[1] and r[1] != 'system' and r[1] not in members:
+            members.insert(0, r[1])
+        if name == '#general':
+            cur.execute("SELECT username FROM users")
+            all_u = [u[0] for u in cur.fetchall()]
+            for u in all_u:
+                if u not in members:
+                    members.append(u)
+        conn.close()
+        emit('group_info_data', {
+            'name': r[0],
+            'creator': r[1] or 'system',
+            'description': r[2] or '',
+            'avatar': r[3] or '',
+            'members': members,
+            'mods': _parse_json_list(r[5]),
+            'pinned_msg': r[6] or ''
+        })
+    else:
+        conn.close()
+
+@socketio.on('update_group_settings')
+def on_update_group_settings(data):
+    old_name = data.get('old_name', '').strip()
+    new_name = data.get('new_name', old_name).strip()
+    if new_name and not new_name.startswith('#'):
+        new_name = '#' + new_name
+    if old_name == '#general':
+        new_name = '#general'
+    desc = data.get('description', '').strip()
+    avatar = data.get('avatar')
+    user = data.get('user', '')
+
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT creator, mods, avatar FROM channels WHERE name = %s", (old_name,))
+    else:
+        cur.execute("SELECT creator, mods, avatar FROM channels WHERE name = ?", (old_name,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return
+
+    creator, mods_raw, old_avatar = row[0], row[1], row[2]
+    mods = _parse_json_list(mods_raw)
+    if user != creator and user not in mods and user != 'totr' and creator != 'system':
+        conn.close()
+        return
+
+    final_avatar = old_avatar
+    if avatar is not None:
+        if avatar == '':
+            final_avatar = ''
+        else:
+            cloud_url = upload_to_cloudinary(avatar, "image") if CLOUDINARY_URL else None
+            final_avatar = cloud_url if cloud_url else avatar
+
+    try:
+        if db_type == 'postgres':
+            cur.execute(
+                "UPDATE channels SET name = %s, description = %s, avatar = %s WHERE name = %s",
+                (new_name, desc, final_avatar, old_name)
+            )
+            if new_name != old_name:
+                cur.execute("UPDATE messages SET target = %s WHERE target = %s", (new_name, old_name))
+        else:
+            cur.execute(
+                "UPDATE channels SET name = ?, description = ?, avatar = ? WHERE name = ?",
+                (new_name, desc, final_avatar, old_name)
+            )
+            if new_name != old_name:
+                cur.execute("UPDATE messages SET target = ? WHERE target = ?", (new_name, old_name))
+        conn.commit()
+    except Exception as e:
+        print("update_group_settings error:", e)
+    finally:
+        conn.close()
+
+    emit('group_updated', {'old_name': old_name, 'new_name': new_name}, broadcast=True)
+    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+
+@socketio.on('group_member_action')
+def on_group_member_action(data):
+    group_name = data.get('group_name', '')
+    actor = data.get('actor', '')
+    target_user = data.get('target_user', '')
+    action = data.get('action', '')
+
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT creator, members, mods FROM channels WHERE name = %s", (group_name,))
+    else:
+        cur.execute("SELECT creator, members, mods FROM channels WHERE name = ?", (group_name,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return
+
+    creator, members_raw, mods_raw = row[0], row[1], row[2]
+    members = _parse_json_list(members_raw)
+    mods = _parse_json_list(mods_raw)
+    if creator and creator != 'system' and creator not in members:
+        members.insert(0, creator)
+
+    is_admin = (actor == creator or actor in mods or actor == 'totr')
+
+    if action == 'join':
+        if actor and actor not in members:
+            members.append(actor)
+            join_room(group_name)
+    elif action == 'leave':
+        if actor in members and actor != creator:
+            members.remove(actor)
+            if actor in mods:
+                mods.remove(actor)
+    elif action == 'add' and is_admin:
+        if target_user and target_user not in members:
+            members.append(target_user)
+    elif action == 'remove' and is_admin:
+        if target_user in members and target_user != creator:
+            members.remove(target_user)
+            if target_user in mods:
+                mods.remove(target_user)
+    elif action == 'toggle_mod' and (actor == creator or actor == 'totr'):
+        if target_user in mods:
+            mods.remove(target_user)
+        elif target_user in members and target_user != creator:
+            mods.append(target_user)
+
+    if db_type == 'postgres':
+        cur.execute("UPDATE channels SET members = %s, mods = %s WHERE name = %s", (json.dumps(members), json.dumps(mods), group_name))
+    else:
+        cur.execute("UPDATE channels SET members = ?, mods = ? WHERE name = ?", (json.dumps(members), json.dumps(mods), group_name))
+    conn.commit()
+    conn.close()
+
+    emit('group_updated', {'old_name': group_name, 'new_name': group_name}, broadcast=True)
+    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+
+@socketio.on('delete_group')
+def on_delete_group(data):
+    group_name = data.get('group_name', '')
+    actor = data.get('actor', '')
+    if not group_name or group_name == '#general':
+        return
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT creator FROM channels WHERE name = %s", (group_name,))
+    else:
+        cur.execute("SELECT creator FROM channels WHERE name = ?", (group_name,))
+    row = cur.fetchone()
+    if row and (row[0] == actor or actor == 'totr'):
+        if db_type == 'postgres':
+            cur.execute("DELETE FROM channels WHERE name = %s", (group_name,))
+            cur.execute("DELETE FROM messages WHERE target = %s", (group_name,))
+        else:
+            cur.execute("DELETE FROM channels WHERE name = ?", (group_name,))
+            cur.execute("DELETE FROM messages WHERE target = ?", (group_name,))
+        conn.commit()
+    conn.close()
+    emit('group_deleted', {'group_name': group_name}, broadcast=True)
+    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
 
 @socketio.on('admin_get_users')
 def on_admin_get_users():
@@ -923,7 +1148,7 @@ def on_update_avatar(data):
     avatar = data.get('avatar', '')
     if not user or not avatar:
         return
-    cloud_url = upload_to_cloudinary(avatar, "image") if CLOUDINARY_URL else None
+    cloud_url = upload_to_cloudinary(avatar, "image")
     final_avatar = cloud_url if cloud_url else avatar
 
     conn, db_type = get_db()
@@ -967,7 +1192,7 @@ def on_change_password(data):
     emit('pass_response', {'status': 'error', 'message': 'Неверный старый пароль!'})
 
 @socketio.on('get_users')
-def on_get_users(broadcast_all=False):
+def on_get_users():
     conn, db_type = get_db()
     cur = conn.cursor()
     cur.execute("SELECT username, role, last_seen, avatar, region, language FROM users")
@@ -984,7 +1209,7 @@ def on_get_users(broadcast_all=False):
         for r in cur.fetchall()
     ]
     conn.close()
-    emit('users_list', {'users': users}, broadcast=broadcast_all)
+    emit('users_list', {'users': users}, broadcast=True)
 
 @socketio.on('user_typing')
 def on_user_typing(data):
@@ -1019,7 +1244,7 @@ def on_mark_read(data):
     conn.close()
     emit('messages_read', {'user': user, 'target': target}, room=target)
 
-# --- СООБЩЕНИЯ И ИСТОРИЯ ЧАТА (БЫСТРАЯ ДОСТАВКА + ФОНОВОЕ СОХРАНЕНИЕ) ---
+# --- СООБЩЕНИЯ И ИСТОРИЯ ЧАТА (ОПТИМИЗИРОВАНО: ПОСЛЕДНИЕ 60) ---
 
 @socketio.on('load_history')
 def on_load_history(data):
@@ -1042,12 +1267,12 @@ def on_load_history(data):
         if db_type == 'postgres':
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 30
+                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 60
             """, (target,))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 30
+                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 60
             """, (target,))
     else:
         if db_type == 'postgres':
@@ -1055,14 +1280,14 @@ def on_load_history(data):
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
-                ORDER BY id DESC LIMIT 30
+                ORDER BY id DESC LIMIT 60
             """, (user, target, target, user))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
-                ORDER BY id DESC LIMIT 30
+                ORDER BY id DESC LIMIT 60
             """, (user, target, target, user))
 
     rows = list(reversed(cur.fetchall()))
@@ -1077,57 +1302,28 @@ def on_load_history(data):
         })
     emit('history_loaded', {'messages': msgs, 'pinned_msg': pinned_msg})
 
-def _save_msg_and_push_bg(data, temp_id):
-    try:
-        conn, db_type = get_db()
-        cur = conn.cursor()
-
-        if db_type == 'postgres':
-            cur.execute("""
-                INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
-            """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
-            real_id = cur.fetchone()[0]
-        else:
-            cur.execute("""
-                INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
-            real_id = cur.lastrowid
-
-        conn.commit()
-        conn.close()
-
-        target = data['target']
-        sender = data['sender']
-        id_update = {'temp_id': temp_id, 'real_id': real_id}
-        if target.startswith('#'):
-            socketio.emit('msg_id_confirmed', id_update, room=target)
-        else:
-            socketio.emit('msg_id_confirmed', id_update, room=target)
-            if sender != target:
-                socketio.emit('msg_id_confirmed', id_update, room=sender)
-
-        if not target.startswith('#'):
-            recipient_active_chat = user_active_chats.get(target)
-            if recipient_active_chat != sender:
-                display_text = data['msg']
-                if data.get('msg_type') == 'voice':
-                    display_text = '🎤 Голосовое сообщение'
-                elif data.get('msg_type') == 'video_note':
-                    display_text = '📹 Видео-сообщение'
-                elif data.get('msg_type') == 'sticker':
-                    display_text = '🎨 Стикер'
-                elif data.get('msg_type') == 'file':
-                    display_text = '📁 Файл'
-                send_web_push(target, f"Сообщение от {sender}", display_text)
-    except Exception as e:
-        print("Background save_msg error:", e)
-
 @socketio.on('send_msg')
 def on_send_msg(data):
-    temp_id = int(time.time() * 1000)
-    data['id'] = temp_id
+    conn, db_type = get_db()
+    cur = conn.cursor()
+
+    if db_type == 'postgres':
+        cur.execute("""
+            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
+            VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
+        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+        msg_id = cur.fetchone()[0]
+    else:
+        cur.execute("""
+            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+        msg_id = cur.lastrowid
+
+    conn.commit()
+    conn.close()
+
+    data['id'] = msg_id
     data['is_read'] = 0
     data['is_edited'] = 0
     target = data['target']
@@ -1140,7 +1336,18 @@ def on_send_msg(data):
         if sender != target:
             emit('new_msg', data, room=sender)
 
-    socketio.start_background_task(_save_msg_and_push_bg, dict(data), temp_id)
+        recipient_active_chat = user_active_chats.get(target)
+        if recipient_active_chat != sender:
+            display_text = data['msg']
+            if data.get('msg_type') == 'voice':
+                display_text = '🎤 Голосовое сообщение'
+            elif data.get('msg_type') == 'video_note':
+                display_text = '📹 Видео-сообщение'
+            elif data.get('msg_type') == 'sticker':
+                display_text = '🎨 Стикер'
+            elif data.get('msg_type') == 'file':
+                display_text = '📁 Файл'
+            send_web_push(target, f"Сообщение от {sender}", display_text)
 
 @socketio.on('edit_msg')
 def on_edit_msg(data):
