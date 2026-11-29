@@ -9,6 +9,7 @@ import base64
 import urllib.request
 import urllib.parse
 import psycopg2
+from psycopg2 import pool
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from pywebpush import webpush, WebPushException
@@ -35,13 +36,48 @@ VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
 VAPID_CLAIM_EMAIL = os.environ.get('VAPID_CLAIM_EMAIL', 'mailto:admin@example.com')
 CLOUDINARY_URL = os.environ.get('CLOUDINARY_URL', '')
 
-# --- БАЗА ДАННЫХ ---
+# --- ПУЛ ПОСТОЯННЫХ СОЕДИНЕНИЙ С БАЗОЙ ДАННЫХ ---
+
+pg_pool = None
+
+class PooledConn:
+    def __init__(self, p):
+        self._pool = p
+        self._conn = p.getconn()
+        try:
+            with self._conn.cursor() as c:
+                c.execute("SELECT 1")
+        except Exception:
+            try:
+                p.putconn(self._conn, close=True)
+            except Exception:
+                pass
+            self._conn = p.getconn()
+
+    def cursor(self):
+        return self._conn.cursor()
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if self._conn:
+            try:
+                self._pool.putconn(self._conn)
+            except Exception:
+                pass
+            self._conn = None
 
 def get_db():
+    global pg_pool
     if DATABASE_URL:
-        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-        conn = psycopg2.connect(url, sslmode='require')
-        return conn, 'postgres'
+        if pg_pool is None:
+            url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+            pg_pool = pool.ThreadedConnectionPool(1, 10, dsn=url, sslmode='require')
+        return PooledConn(pg_pool), 'postgres'
     else:
         BASE_DIR = os.path.dirname(os.path.abspath(__file__))
         DB_PATH = os.path.join(BASE_DIR, "messenger.db")
@@ -373,7 +409,7 @@ def send_web_push(username, title, body):
         except Exception as e:
             print("Push Error:", e)
 
-# --- ОБЛАЧНАЯ ЗАГРУЗКА МЕДИА (CLOUDINARY ЕСЛИ ЗАДАН) ---
+# --- ОБЛАЧНАЯ ЗАГРУЗКА МЕДИА (CLOUDINARY) ---
 
 def upload_to_cloudinary(data_uri, resource_type="auto"):
     if not CLOUDINARY_URL or not CLOUDINARY_URL.startswith("cloudinary://"):
@@ -419,6 +455,17 @@ def upload_media_route():
 @app.route('/')
 def index():
     return render_template('index.html', vapid_public_key=VAPID_PUBLIC_KEY)
+
+@app.route('/ping')
+def ping():
+    try:
+        conn, _ = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT 1")
+        conn.close()
+    except Exception:
+        pass
+    return "OK", 200
 
 @app.route('/manifest.json')
 def serve_manifest():
@@ -502,7 +549,7 @@ def on_disconnect():
                 cur.execute("UPDATE users SET last_seen = ? WHERE username = ?", (now, uname))
             conn.commit()
             conn.close()
-            on_get_users()
+            on_get_users(broadcast_all=True)
             break
 
     for room_id, users in list(call_rooms.items()):
@@ -560,7 +607,7 @@ def _complete_login(username, role, avatar, lang, region, token=None):
     if token:
         payload['token'] = token
     emit('auth_response', payload)
-    on_get_users()
+    on_get_users(broadcast_all=True)
 
 @socketio.on('login')
 def on_login(data):
@@ -666,7 +713,7 @@ def on_change_language(data):
     conn.commit()
     conn.close()
     emit('language_changed', {'language': lang})
-    on_get_users()
+    on_get_users(broadcast_all=True)
 
 @socketio.on('change_region')
 def on_change_region(data):
@@ -682,7 +729,7 @@ def on_change_region(data):
         cur.execute("UPDATE users SET region = ? WHERE username = ?", (region, user))
     conn.commit()
     conn.close()
-    on_get_users()
+    on_get_users(broadcast_all=True)
 
 # --- WEBRTC ЗВОНКИ ---
 
@@ -727,7 +774,7 @@ def on_call_start(data):
     room_id = data.get('roomId', f"call_{min(caller, target)}_{max(caller, target)}")
 
     push_title = f"📹 Входящий видеозвонок от {caller}" if is_video else f"📞 Входящий звонок от {caller}"
-    send_web_push(target, push_title, "Нажмите, чтобы ответить на звонок")
+    socketio.start_background_task(send_web_push, target, push_title, "Нажмите, чтобы ответить на звонок")
 
     call_payload = {
         'caller': caller,
@@ -876,7 +923,7 @@ def on_update_avatar(data):
     avatar = data.get('avatar', '')
     if not user or not avatar:
         return
-    cloud_url = upload_to_cloudinary(avatar, "image")
+    cloud_url = upload_to_cloudinary(avatar, "image") if CLOUDINARY_URL else None
     final_avatar = cloud_url if cloud_url else avatar
 
     conn, db_type = get_db()
@@ -920,7 +967,7 @@ def on_change_password(data):
     emit('pass_response', {'status': 'error', 'message': 'Неверный старый пароль!'})
 
 @socketio.on('get_users')
-def on_get_users():
+def on_get_users(broadcast_all=False):
     conn, db_type = get_db()
     cur = conn.cursor()
     cur.execute("SELECT username, role, last_seen, avatar, region, language FROM users")
@@ -937,7 +984,7 @@ def on_get_users():
         for r in cur.fetchall()
     ]
     conn.close()
-    emit('users_list', {'users': users}, broadcast=True)
+    emit('users_list', {'users': users}, broadcast=broadcast_all)
 
 @socketio.on('user_typing')
 def on_user_typing(data):
@@ -972,7 +1019,7 @@ def on_mark_read(data):
     conn.close()
     emit('messages_read', {'user': user, 'target': target}, room=target)
 
-# --- СООБЩЕНИЯ И ИСТОРИЯ ЧАТА (ОПТИМИЗИРОВАНО: ПОСЛЕДНИЕ 60) ---
+# --- СООБЩЕНИЯ И ИСТОРИЯ ЧАТА (БЫСТРАЯ ДОСТАВКА + ФОНОВОЕ СОХРАНЕНИЕ) ---
 
 @socketio.on('load_history')
 def on_load_history(data):
@@ -995,12 +1042,12 @@ def on_load_history(data):
         if db_type == 'postgres':
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 60
+                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 30
             """, (target,))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 60
+                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 30
             """, (target,))
     else:
         if db_type == 'postgres':
@@ -1008,14 +1055,14 @@ def on_load_history(data):
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 30
             """, (user, target, target, user))
         else:
             cur.execute("""
                 SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
                 FROM messages
                 WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
-                ORDER BY id DESC LIMIT 60
+                ORDER BY id DESC LIMIT 30
             """, (user, target, target, user))
 
     rows = list(reversed(cur.fetchall()))
@@ -1030,28 +1077,57 @@ def on_load_history(data):
         })
     emit('history_loaded', {'messages': msgs, 'pinned_msg': pinned_msg})
 
+def _save_msg_and_push_bg(data, temp_id):
+    try:
+        conn, db_type = get_db()
+        cur = conn.cursor()
+
+        if db_type == 'postgres':
+            cur.execute("""
+                INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
+                VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
+            """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+            real_id = cur.fetchone()[0]
+        else:
+            cur.execute("""
+                INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+            real_id = cur.lastrowid
+
+        conn.commit()
+        conn.close()
+
+        target = data['target']
+        sender = data['sender']
+        id_update = {'temp_id': temp_id, 'real_id': real_id}
+        if target.startswith('#'):
+            socketio.emit('msg_id_confirmed', id_update, room=target)
+        else:
+            socketio.emit('msg_id_confirmed', id_update, room=target)
+            if sender != target:
+                socketio.emit('msg_id_confirmed', id_update, room=sender)
+
+        if not target.startswith('#'):
+            recipient_active_chat = user_active_chats.get(target)
+            if recipient_active_chat != sender:
+                display_text = data['msg']
+                if data.get('msg_type') == 'voice':
+                    display_text = '🎤 Голосовое сообщение'
+                elif data.get('msg_type') == 'video_note':
+                    display_text = '📹 Видео-сообщение'
+                elif data.get('msg_type') == 'sticker':
+                    display_text = '🎨 Стикер'
+                elif data.get('msg_type') == 'file':
+                    display_text = '📁 Файл'
+                send_web_push(target, f"Сообщение от {sender}", display_text)
+    except Exception as e:
+        print("Background save_msg error:", e)
+
 @socketio.on('send_msg')
 def on_send_msg(data):
-    conn, db_type = get_db()
-    cur = conn.cursor()
-
-    if db_type == 'postgres':
-        cur.execute("""
-            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-            VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
-        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
-        msg_id = cur.fetchone()[0]
-    else:
-        cur.execute("""
-            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
-        msg_id = cur.lastrowid
-
-    conn.commit()
-    conn.close()
-
-    data['id'] = msg_id
+    temp_id = int(time.time() * 1000)
+    data['id'] = temp_id
     data['is_read'] = 0
     data['is_edited'] = 0
     target = data['target']
@@ -1064,18 +1140,7 @@ def on_send_msg(data):
         if sender != target:
             emit('new_msg', data, room=sender)
 
-        recipient_active_chat = user_active_chats.get(target)
-        if recipient_active_chat != sender:
-            display_text = data['msg']
-            if data.get('msg_type') == 'voice':
-                display_text = '🎤 Голосовое сообщение'
-            elif data.get('msg_type') == 'video_note':
-                display_text = '📹 Видео-сообщение'
-            elif data.get('msg_type') == 'sticker':
-                display_text = '🎨 Стикер'
-            elif data.get('msg_type') == 'file':
-                display_text = '📁 Файл'
-            send_web_push(target, f"Сообщение от {sender}", display_text)
+    socketio.start_background_task(_save_msg_and_push_bg, dict(data), temp_id)
 
 @socketio.on('edit_msg')
 def on_edit_msg(data):
