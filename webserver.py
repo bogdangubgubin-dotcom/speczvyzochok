@@ -9,6 +9,7 @@ import base64
 import urllib.request
 import urllib.parse
 import psycopg2
+from psycopg2 import pool
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from pywebpush import webpush, WebPushException
@@ -37,20 +38,106 @@ CLOUDINARY_URL = os.environ.get('CLOUDINARY_URL', '')
 
 # --- БАЗА ДАННЫХ ---
 
+_pg_pool = None
+
+class PooledConnWrapper:
+    def __init__(self, conn, pg_pool):
+        self._conn = conn
+        self._pool = pg_pool
+        self._closed = False
+
+    def cursor(self):
+        return self._conn.cursor()
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                if not self._conn.closed:
+                    self._conn.rollback()
+                    self._pool.putconn(self._conn)
+                else:
+                    self._pool.putconn(self._conn, close=True)
+            except Exception:
+                pass
+
+def _clean_pg_url(raw_url):
+    url = raw_url.replace("postgres://", "postgresql://", 1)
+    parsed = urllib.parse.urlparse(url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    qs.pop('channel_binding', None)
+    if 'sslmode' not in qs:
+        qs['sslmode'] = ['require']
+    new_query = urllib.parse.urlencode(qs, doseq=True)
+    return urllib.parse.urlunparse(parsed._replace(query=new_query))
+
+def _init_pg_pool():
+    global _pg_pool
+    if _pg_pool is None and DATABASE_URL:
+        clean_url = _clean_pg_url(DATABASE_URL)
+        _pg_pool = pool.ThreadedConnectionPool(1, 10, dsn=clean_url, connect_timeout=10)
+    return _pg_pool
+
 def get_db():
     if DATABASE_URL:
-        url = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-        conn = psycopg2.connect(url, sslmode='require')
-        return conn, 'postgres'
+        pg_pool = _init_pg_pool()
+        conn = pg_pool.getconn()
+        try:
+            with conn.cursor() as c:
+                c.execute("SELECT 1")
+            conn.commit()
+        except Exception:
+            try:
+                pg_pool.putconn(conn, close=True)
+            except Exception:
+                pass
+            conn = pg_pool.getconn()
+        return PooledConnWrapper(conn, pg_pool), 'postgres'
     else:
         BASE_DIR = os.path.dirname(os.path.abspath(__file__))
         DB_PATH = os.path.join(BASE_DIR, "messenger.db")
         conn = sqlite3.connect(DB_PATH, timeout=10)
         return conn, 'sqlite'
 
+_channels_cache = {'data': None, 'ts': 0}
+_users_cache = {'data': None, 'ts': 0}
+
+def _invalidate_caches():
+    _channels_cache['ts'] = 0
+    _users_cache['ts'] = 0
+
+def _keepalive_db_loop():
+    while True:
+        time.sleep(240)
+        if DATABASE_URL:
+            try:
+                conn, _ = get_db()
+                with conn.cursor() as c:
+                    c.execute("SELECT 1")
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
 def init_db():
     conn, db_type = get_db()
     cur = conn.cursor()
+    try:
+        cur.execute("SELECT 1 FROM users LIMIT 1")
+        cur.execute("SELECT 1 FROM channels LIMIT 1")
+        cur.execute("SELECT 1 FROM messages LIMIT 1")
+        cur.execute("SELECT 1 FROM sessions LIMIT 1")
+        conn.commit()
+        conn.close()
+        return
+    except Exception:
+        conn.rollback()
 
     if db_type == 'postgres':
         cur.execute("""
@@ -458,6 +545,7 @@ def upload_avatar_route():
             cur.execute("UPDATE users SET avatar = ? WHERE username = ?", (final_avatar, user))
         conn.commit()
         conn.close()
+        _invalidate_caches()
         socketio.emit('avatar_updated', {'user': user, 'avatar': final_avatar})
         return jsonify({'status': 'ok', 'avatar': final_avatar})
     except Exception as e:
@@ -594,29 +682,133 @@ def on_save_push_subscription(data):
     finally:
         conn.close()
 
+def _build_users_list(cur):
+    cur.execute("SELECT username, role, last_seen, avatar, region, language FROM users")
+    return [
+        {
+            'username': r[0],
+            'role': r[1],
+            'online': (r[0] in online_users),
+            'last_seen': r[2],
+            'avatar': r[3] or '',
+            'region': r[4] or 'auto',
+            'language': r[5] or 'ru'
+        }
+        for r in cur.fetchall()
+    ]
+
+def _format_msg_row(r):
+    msg_id, sender, target, msg_val, msg_type = r[0], r[1], r[2], r[3], r[4]
+    if msg_type in ('file', 'voice', 'video_note') and msg_val and len(msg_val) > 60000:
+        try:
+            parsed = json.loads(msg_val)
+            if isinstance(parsed, dict) and parsed.get('data') and not parsed.get('url'):
+                stub = {'lazy': True, 'id': msg_id}
+                if parsed.get('name'):
+                    stub['name'] = parsed['name']
+                if parsed.get('mime'):
+                    stub['mime'] = parsed['mime']
+                msg_val = json.dumps(stub, ensure_ascii=False)
+        except Exception:
+            pass
+    return {
+        'id': msg_id, 'sender': sender, 'target': target, 'msg': msg_val,
+        'msg_type': msg_type, 'reply_to': r[5], 'reply_text': r[6],
+        'reactions': r[7], 'ttl': r[8], 'is_read': r[9], 'is_edited': r[10]
+    }
+
+def _fetch_history_payload(cur, db_type, user, target):
+    pinned_msg = ""
+    if target.startswith('#'):
+        if db_type == 'postgres':
+            cur.execute("SELECT pinned_msg FROM channels WHERE name = %s", (target,))
+        else:
+            cur.execute("SELECT pinned_msg FROM channels WHERE name = ?", (target,))
+        p_row = cur.fetchone()
+        if p_row:
+            pinned_msg = p_row[0] or ""
+
+        if db_type == 'postgres':
+            cur.execute("""
+                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 25
+            """, (target,))
+        else:
+            cur.execute("""
+                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 25
+            """, (target,))
+    else:
+        if db_type == 'postgres':
+            cur.execute("""
+                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                FROM messages
+                WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
+                ORDER BY id DESC LIMIT 25
+            """, (user, target, target, user))
+        else:
+            cur.execute("""
+                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                FROM messages
+                WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
+                ORDER BY id DESC LIMIT 25
+            """, (user, target, target, user))
+
+    rows = list(reversed(cur.fetchall()))
+    return {'messages': [_format_msg_row(r) for r in rows], 'pinned_msg': pinned_msg}
+
 def _complete_login(username, role, avatar, lang, region, token=None):
     online_users[username] = request.sid
     user_active_chats[username] = '#general'
     join_room(username)
     join_room('#general')
+
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    channels = []
+    users = []
+    init_history = {'messages': [], 'pinned_msg': ''}
     try:
-        for ch in get_all_channels():
-            if ch['name'] == '#general' or username in ch['members'] or ch['creator'] == username:
-                join_room(ch['name'])
-    except Exception:
-        pass
+        cur.execute("SELECT name, creator, description, avatar, members, mods, pinned_msg FROM channels ORDER BY id ASC")
+        for r in cur.fetchall():
+            members = _parse_json_list(r[4])
+            if r[1] and r[1] != 'system' and r[1] not in members:
+                members.insert(0, r[1])
+            ch_obj = {
+                'name': r[0],
+                'creator': r[1] or 'system',
+                'description': r[2] or '',
+                'avatar': r[3] or '',
+                'members': members,
+                'mods': _parse_json_list(r[5]),
+                'pinned_msg': r[6] or ''
+            }
+            channels.append(ch_obj)
+            if ch_obj['name'] == '#general' or username in members or ch_obj['creator'] == username:
+                join_room(ch_obj['name'])
+
+        users = _build_users_list(cur)
+        init_history = _fetch_history_payload(cur, db_type, username, '#general')
+    except Exception as e:
+        print("Complete login fetch error:", e)
+    finally:
+        conn.close()
+
     payload = {
         'status': 'ok',
         'username': username,
         'role': role,
         'avatar': avatar or '',
         'language': lang or 'ru',
-        'region': region or 'auto'
+        'region': region or 'auto',
+        'channels': channels,
+        'users': users,
+        'init_history': init_history
     }
     if token:
         payload['token'] = token
     emit('auth_response', payload)
-    on_get_users(broadcast_all=True)
+    emit('users_list', {'users': users}, broadcast=True, include_self=False)
 
 @socketio.on('login')
 def on_login(data):
@@ -852,7 +1044,10 @@ def _parse_json_list(val):
     except Exception:
         return [x.strip() for x in str(val).split(',') if x.strip()]
 
-def get_all_channels():
+def get_all_channels(force=False):
+    now = time.time()
+    if not force and _channels_cache['data'] is not None and (now - _channels_cache['ts'] < 15):
+        return _channels_cache['data']
     conn, db_type = get_db()
     cur = conn.cursor()
     cur.execute("SELECT name, creator, description, avatar, members, mods, pinned_msg FROM channels ORDER BY id ASC")
@@ -871,6 +1066,8 @@ def get_all_channels():
             'pinned_msg': r[6] or ''
         })
     conn.close()
+    _channels_cache['data'] = chs
+    _channels_cache['ts'] = now
     return chs
 
 @socketio.on('create_channel')
@@ -906,7 +1103,8 @@ def on_create_channel(data):
         print("create_channel error:", e)
     finally:
         conn.close()
-    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+    _invalidate_caches()
+    emit('channels_list', {'channels': get_all_channels(force=True)}, broadcast=True)
 
 @socketio.on('get_channels')
 def on_get_channels():
@@ -1004,7 +1202,8 @@ def on_update_group_settings(data):
         conn.close()
 
     emit('group_updated', {'old_name': old_name, 'new_name': new_name}, broadcast=True)
-    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+    _invalidate_caches()
+    emit('channels_list', {'channels': get_all_channels(force=True)}, broadcast=True)
 
 @socketio.on('group_member_action')
 def on_group_member_action(data):
@@ -1063,7 +1262,8 @@ def on_group_member_action(data):
     conn.close()
 
     emit('group_updated', {'old_name': group_name, 'new_name': group_name}, broadcast=True)
-    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+    _invalidate_caches()
+    emit('channels_list', {'channels': get_all_channels(force=True)}, broadcast=True)
 
 @socketio.on('delete_group')
 def on_delete_group(data):
@@ -1088,7 +1288,8 @@ def on_delete_group(data):
         conn.commit()
     conn.close()
     emit('group_deleted', {'group_name': group_name}, broadcast=True)
-    emit('channels_list', {'channels': get_all_channels()}, broadcast=True)
+    _invalidate_caches()
+    emit('channels_list', {'channels': get_all_channels(force=True)}, broadcast=True)
 
 @socketio.on('admin_get_users')
 def on_admin_get_users():
@@ -1159,6 +1360,7 @@ def on_update_avatar(data):
         cur.execute("UPDATE users SET avatar = ? WHERE username = ?", (final_avatar, user))
     conn.commit()
     conn.close()
+    _invalidate_caches()
     emit('avatar_updated', {'user': user, 'avatar': final_avatar}, broadcast=True)
 
 @socketio.on('change_password')
@@ -1193,22 +1395,17 @@ def on_change_password(data):
 
 @socketio.on('get_users')
 def on_get_users(broadcast_all=False):
+    now = time.time()
+    if not broadcast_all and _users_cache['data'] is not None and (now - _users_cache['ts'] < 10):
+        users = [{**u, 'online': (u['username'] in online_users)} for u in _users_cache['data']]
+        emit('users_list', {'users': users})
+        return
     conn, db_type = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT username, role, last_seen, avatar, region, language FROM users")
-    users = [
-        {
-            'username': r[0],
-            'role': r[1],
-            'online': (r[0] in online_users),
-            'last_seen': r[2],
-            'avatar': r[3] or '',
-            'region': r[4] or 'auto',
-            'language': r[5] or 'ru'
-        }
-        for r in cur.fetchall()
-    ]
+    users = _build_users_list(cur)
     conn.close()
+    _users_cache['data'] = users
+    _users_cache['ts'] = now
     if broadcast_all:
         emit('users_list', {'users': users}, broadcast=True)
     else:
@@ -1253,57 +1450,29 @@ def on_mark_read(data):
 def on_load_history(data):
     user = data['user']
     target = data['target']
-    conn, db_type = get_db()
-    cur = conn.cursor()
-
-    pinned_msg = ""
     if target.startswith('#'):
         join_room(target)
-        if db_type == 'postgres':
-            cur.execute("SELECT pinned_msg FROM channels WHERE name = %s", (target,))
-        else:
-            cur.execute("SELECT pinned_msg FROM channels WHERE name = ?", (target,))
-        p_row = cur.fetchone()
-        if p_row:
-            pinned_msg = p_row[0]
-
-        if db_type == 'postgres':
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 25
-            """, (target,))
-        else:
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 25
-            """, (target,))
-    else:
-        if db_type == 'postgres':
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages
-                WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
-                ORDER BY id DESC LIMIT 25
-            """, (user, target, target, user))
-        else:
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages
-                WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
-                ORDER BY id DESC LIMIT 25
-            """, (user, target, target, user))
-
-    rows = list(reversed(cur.fetchall()))
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    payload = _fetch_history_payload(cur, db_type, user, target)
     conn.close()
+    emit('history_loaded', payload)
 
-    msgs = []
-    for r in rows:
-        msgs.append({
-            'id': r[0], 'sender': r[1], 'target': r[2], 'msg': r[3],
-            'msg_type': r[4], 'reply_to': r[5], 'reply_text': r[6],
-            'reactions': r[7], 'ttl': r[8], 'is_read': r[9], 'is_edited': r[10]
-        })
-    emit('history_loaded', {'messages': msgs, 'pinned_msg': pinned_msg})
+@socketio.on('load_media_item')
+def on_load_media_item(data):
+    msg_id = data.get('msg_id')
+    if not msg_id:
+        return
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT id, message, msg_type FROM messages WHERE id = %s", (msg_id,))
+    else:
+        cur.execute("SELECT id, message, msg_type FROM messages WHERE id = ?", (msg_id,))
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        emit('media_item_loaded', {'msg_id': row[0], 'msg': row[1], 'msg_type': row[2]})
 
 @socketio.on('send_msg')
 def on_send_msg(data):
