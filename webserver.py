@@ -35,6 +35,7 @@ VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
 VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
 VAPID_CLAIM_EMAIL = os.environ.get('VAPID_CLAIM_EMAIL', 'mailto:admin@example.com')
 CLOUDINARY_URL = os.environ.get('CLOUDINARY_URL', '')
+ADMIN_USERNAME = os.environ.get('ADMIN_USERNAME', '').strip()
 
 # --- БАЗА ДАННЫХ ---
 
@@ -112,16 +113,78 @@ def _invalidate_caches():
     _channels_cache['ts'] = 0
     _users_cache['ts'] = 0
 
+def _purge_expired_records():
+    try:
+        conn, db_type = get_db()
+        cur = conn.cursor()
+        now = int(time.time())
+        cutoff_session = now - (30 * 86400)
+        if db_type == 'postgres':
+            cur.execute("DELETE FROM sessions WHERE created_at > 0 AND created_at < %s", (cutoff_session,))
+            cur.execute("DELETE FROM messages WHERE expires_at > 0 AND expires_at <= %s", (now,))
+        else:
+            cur.execute("DELETE FROM sessions WHERE created_at > 0 AND created_at < ?", (cutoff_session,))
+            cur.execute("DELETE FROM messages WHERE expires_at > 0 AND expires_at <= ?", (now,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
 def _keepalive_db_loop():
+    tick = 0
     while True:
-        time.sleep(240)
-        if DATABASE_URL:
+        time.sleep(30)
+        tick += 1
+        _purge_expired_records()
+        if tick % 8 == 0 and DATABASE_URL:
             try:
                 conn, _ = get_db()
                 with conn.cursor() as c:
                     c.execute("SELECT 1")
                 conn.commit()
                 conn.close()
+            except Exception:
+                pass
+
+def _ensure_extra_schema(cur, conn, db_type):
+    if db_type == 'postgres':
+        for sql in [
+            "ALTER TABLE messages ADD COLUMN IF NOT EXISTS expires_at BIGINT DEFAULT 0;",
+            """CREATE TABLE IF NOT EXISTS runner_scores (
+                username VARCHAR(255) PRIMARY KEY,
+                score INT DEFAULT 0,
+                updated_at BIGINT DEFAULT 0
+            );"""
+        ]:
+            try:
+                cur.execute(sql)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+        if ADMIN_USERNAME:
+            try:
+                cur.execute("UPDATE users SET role = 'admin' WHERE username = %s;", (ADMIN_USERNAME,))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+    else:
+        for sql in [
+            "ALTER TABLE messages ADD COLUMN expires_at INTEGER DEFAULT 0",
+            """CREATE TABLE IF NOT EXISTS runner_scores (
+                username TEXT PRIMARY KEY,
+                score INTEGER DEFAULT 0,
+                updated_at INTEGER DEFAULT 0
+            )"""
+        ]:
+            try:
+                cur.execute(sql)
+                conn.commit()
+            except Exception:
+                pass
+        if ADMIN_USERNAME:
+            try:
+                cur.execute("UPDATE users SET role = 'admin' WHERE username = ?", (ADMIN_USERNAME,))
+                conn.commit()
             except Exception:
                 pass
 
@@ -134,6 +197,7 @@ def init_db():
         cur.execute("SELECT 1 FROM messages LIMIT 1")
         cur.execute("SELECT 1 FROM sessions LIMIT 1")
         conn.commit()
+        _ensure_extra_schema(cur, conn, db_type)
         conn.close()
         return
     except Exception:
@@ -224,7 +288,7 @@ def init_db():
                 subscription TEXT UNIQUE NOT NULL
             );
         """)
-        cur.execute("UPDATE users SET role = 'admin' WHERE username = 'totr';")
+        _ensure_extra_schema(cur, conn, db_type)
     else:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -306,12 +370,31 @@ def init_db():
                 subscription TEXT UNIQUE NOT NULL
             )
         """)
-        cur.execute("UPDATE users SET role = 'admin' WHERE username = 'totr'")
+        _ensure_extra_schema(cur, conn, db_type)
 
     conn.commit()
     conn.close()
 
 init_db()
+
+def _is_admin_user(username, role=None):
+    if not username:
+        return False
+    if ADMIN_USERNAME and username == ADMIN_USERNAME:
+        return True
+    if role == 'admin':
+        return True
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    try:
+        if db_type == 'postgres':
+            cur.execute("SELECT role FROM users WHERE username = %s", (username,))
+        else:
+            cur.execute("SELECT role FROM users WHERE username = ?", (username,))
+        r = cur.fetchone()
+        return bool(r and r[0] == 'admin')
+    finally:
+        conn.close()
 
 def hash_password(password, salt=None):
     if salt is None:
@@ -717,45 +800,90 @@ def _format_msg_row(r):
         'reactions': r[7], 'ttl': r[8], 'is_read': r[9], 'is_edited': r[10]
     }
 
-def _fetch_history_payload(cur, db_type, user, target):
+def _fetch_history_payload(cur, db_type, user, target, before_id=None, limit=25):
     pinned_msg = ""
+    now = int(time.time())
     if target.startswith('#'):
-        if db_type == 'postgres':
-            cur.execute("SELECT pinned_msg FROM channels WHERE name = %s", (target,))
-        else:
-            cur.execute("SELECT pinned_msg FROM channels WHERE name = ?", (target,))
-        p_row = cur.fetchone()
-        if p_row:
-            pinned_msg = p_row[0] or ""
+        if not before_id:
+            if db_type == 'postgres':
+                cur.execute("SELECT pinned_msg FROM channels WHERE name = %s", (target,))
+            else:
+                cur.execute("SELECT pinned_msg FROM channels WHERE name = ?", (target,))
+            p_row = cur.fetchone()
+            if p_row:
+                pinned_msg = p_row[0] or ""
 
-        if db_type == 'postgres':
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = %s ORDER BY id DESC LIMIT 25
-            """, (target,))
+        if before_id:
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = %s AND id < %s AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id DESC LIMIT %s
+                """, (target, before_id, now, limit + 1))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = ? AND id < ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id DESC LIMIT ?
+                """, (target, before_id, now, limit + 1))
         else:
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages WHERE target = ? ORDER BY id DESC LIMIT 25
-            """, (target,))
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = %s AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id DESC LIMIT %s
+                """, (target, now, limit + 1))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id DESC LIMIT ?
+                """, (target, now, limit + 1))
     else:
-        if db_type == 'postgres':
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages
-                WHERE (sender = %s AND target = %s) OR (sender = %s AND target = %s)
-                ORDER BY id DESC LIMIT 25
-            """, (user, target, target, user))
+        if before_id:
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = %s AND target = %s) OR (sender = %s AND target = %s))
+                      AND id < %s AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id DESC LIMIT %s
+                """, (user, target, target, user, before_id, now, limit + 1))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = ? AND target = ?) OR (sender = ? AND target = ?))
+                      AND id < ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id DESC LIMIT ?
+                """, (user, target, target, user, before_id, now, limit + 1))
         else:
-            cur.execute("""
-                SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
-                FROM messages
-                WHERE (sender = ? AND target = ?) OR (sender = ? AND target = ?)
-                ORDER BY id DESC LIMIT 25
-            """, (user, target, target, user))
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = %s AND target = %s) OR (sender = %s AND target = %s))
+                      AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id DESC LIMIT %s
+                """, (user, target, target, user, now, limit + 1))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = ? AND target = ?) OR (sender = ? AND target = ?))
+                      AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id DESC LIMIT ?
+                """, (user, target, target, user, now, limit + 1))
 
-    rows = list(reversed(cur.fetchall()))
-    return {'messages': [_format_msg_row(r) for r in rows], 'pinned_msg': pinned_msg}
+    fetched = cur.fetchall()
+    has_more = len(fetched) > limit
+    rows = list(reversed(fetched[:limit]))
+    return {
+        'messages': [_format_msg_row(r) for r in rows],
+        'pinned_msg': pinned_msg,
+        'has_more': has_more,
+        'prepend': bool(before_id)
+    }
 
 def _complete_login(username, role, avatar, lang, region, token=None):
     online_users[username] = request.sid
@@ -843,18 +971,19 @@ def on_login_token(data):
         return
     conn, db_type = get_db()
     cur = conn.cursor()
+    cutoff = int(time.time()) - (30 * 86400)
     if db_type == 'postgres':
         cur.execute("""
             SELECT u.username, u.role, u.avatar, u.language, u.region
             FROM sessions s JOIN users u ON s.username = u.username
-            WHERE s.token = %s
-        """, (token,))
+            WHERE s.token = %s AND (s.created_at = 0 OR s.created_at >= %s)
+        """, (token, cutoff))
     else:
         cur.execute("""
             SELECT u.username, u.role, u.avatar, u.language, u.region
             FROM sessions s JOIN users u ON s.username = u.username
-            WHERE s.token = ?
-        """, (token,))
+            WHERE s.token = ? AND (s.created_at = 0 OR s.created_at >= ?)
+        """, (token, cutoff))
     row = cur.fetchone()
     conn.close()
 
@@ -862,6 +991,21 @@ def on_login_token(data):
         _complete_login(row[0], row[1], row[2], row[3], row[4], token=token)
     else:
         emit('session_expired')
+
+@socketio.on('logout_all_sessions')
+def on_logout_all_sessions(data):
+    user = (data.get('user') or '').strip()
+    if not user:
+        return
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("DELETE FROM sessions WHERE username = %s", (user,))
+    else:
+        cur.execute("DELETE FROM sessions WHERE username = ?", (user,))
+    conn.commit()
+    conn.close()
+    emit('session_expired', room=user)
 
 @socketio.on('logout_token')
 def on_logout_token(data):
@@ -887,7 +1031,9 @@ def on_register(data):
     conn, db_type = get_db()
     cur = conn.cursor()
     try:
-        role = 'admin' if username == 'totr' else 'user'
+        cur.execute("SELECT COUNT(*) FROM users")
+        user_count = cur.fetchone()[0]
+        role = 'admin' if (user_count == 0 or (ADMIN_USERNAME and username == ADMIN_USERNAME)) else 'user'
         if db_type == 'postgres':
             cur.execute("INSERT INTO users (username, password_hash, salt, role, language, region) VALUES (%s, %s, %s, %s, 'ru', 'auto')", (username, pwd_hash, salt, role))
         else:
@@ -1168,7 +1314,7 @@ def on_update_group_settings(data):
 
     creator, mods_raw, old_avatar = row[0], row[1], row[2]
     mods = _parse_json_list(mods_raw)
-    if user != creator and user not in mods and user != 'totr' and creator != 'system':
+    if user != creator and user not in mods and not _is_admin_user(user) and creator != 'system':
         conn.close()
         return
 
@@ -1229,7 +1375,7 @@ def on_group_member_action(data):
     if creator and creator != 'system' and creator not in members:
         members.insert(0, creator)
 
-    is_admin = (actor == creator or actor in mods or actor == 'totr')
+    is_admin = (actor == creator or actor in mods or _is_admin_user(actor))
 
     if action == 'join':
         if actor and actor not in members:
@@ -1248,7 +1394,7 @@ def on_group_member_action(data):
             members.remove(target_user)
             if target_user in mods:
                 mods.remove(target_user)
-    elif action == 'toggle_mod' and (actor == creator or actor == 'totr'):
+    elif action == 'toggle_mod' and (actor == creator or _is_admin_user(actor)):
         if target_user in mods:
             mods.remove(target_user)
         elif target_user in members and target_user != creator:
@@ -1278,7 +1424,7 @@ def on_delete_group(data):
     else:
         cur.execute("SELECT creator FROM channels WHERE name = ?", (group_name,))
     row = cur.fetchone()
-    if row and (row[0] == actor or actor == 'totr'):
+    if row and (row[0] == actor or _is_admin_user(actor)):
         if db_type == 'postgres':
             cur.execute("DELETE FROM channels WHERE name = %s", (group_name,))
             cur.execute("DELETE FROM messages WHERE target = %s", (group_name,))
@@ -1310,13 +1456,13 @@ def on_admin_change_role(data):
     if db_type == 'postgres':
         cur.execute("SELECT role FROM users WHERE username = %s", (admin,))
         row = cur.fetchone()
-        if (row and row[0] == 'admin') or admin == 'totr':
+        if (row and row[0] == 'admin') or (ADMIN_USERNAME and admin == ADMIN_USERNAME):
             cur.execute("UPDATE users SET role = %s WHERE username = %s", (new_role, target_user))
             conn.commit()
     else:
         cur.execute("SELECT role FROM users WHERE username = ?", (admin,))
         row = cur.fetchone()
-        if (row and row[0] == 'admin') or admin == 'totr':
+        if (row and row[0] == 'admin') or (ADMIN_USERNAME and admin == ADMIN_USERNAME):
             cur.execute("UPDATE users SET role = ? WHERE username = ?", (new_role, target_user))
             conn.commit()
     conn.close()
@@ -1331,13 +1477,13 @@ def on_admin_delete_user(data):
     if db_type == 'postgres':
         cur.execute("SELECT role FROM users WHERE username = %s", (admin,))
         row = cur.fetchone()
-        if (row and row[0] == 'admin') or admin == 'totr':
+        if (row and row[0] == 'admin') or (ADMIN_USERNAME and admin == ADMIN_USERNAME):
             cur.execute("DELETE FROM users WHERE username = %s", (target_user,))
             conn.commit()
     else:
         cur.execute("SELECT role FROM users WHERE username = ?", (admin,))
         row = cur.fetchone()
-        if (row and row[0] == 'admin') or admin == 'totr':
+        if (row and row[0] == 'admin') or (ADMIN_USERNAME and admin == ADMIN_USERNAME):
             cur.execute("DELETE FROM users WHERE username = ?", (target_user,))
             conn.commit()
     conn.close()
@@ -1450,11 +1596,12 @@ def on_mark_read(data):
 def on_load_history(data):
     user = data['user']
     target = data['target']
+    before_id = data.get('before_id')
     if target.startswith('#'):
         join_room(target)
     conn, db_type = get_db()
     cur = conn.cursor()
-    payload = _fetch_history_payload(cur, db_type, user, target)
+    payload = _fetch_history_payload(cur, db_type, user, target, before_id=before_id)
     conn.close()
     emit('history_loaded', payload)
 
@@ -1474,22 +1621,43 @@ def on_load_media_item(data):
     if row:
         emit('media_item_loaded', {'msg_id': row[0], 'msg': row[1], 'msg_type': row[2]})
 
+_rate_limit_buckets = {}
+
+def _check_rate_limit(user, max_msgs=6, window_sec=3.0):
+    now = time.time()
+    bucket = _rate_limit_buckets.get(user, [])
+    bucket = [t for t in bucket if now - t < window_sec]
+    if len(bucket) >= max_msgs:
+        _rate_limit_buckets[user] = bucket
+        return False
+    bucket.append(now)
+    _rate_limit_buckets[user] = bucket
+    return True
+
 @socketio.on('send_msg')
 def on_send_msg(data):
+    sender = data.get('sender', '')
+    if not _check_rate_limit(sender):
+        emit('rate_limited', {'message': 'Слишком много сообщений! Подождите пару секунд.'})
+        return
+
+    ttl_val = int(data.get('ttl', 0) or 0)
+    expires_at = (int(time.time()) + ttl_val) if ttl_val > 0 else 0
+
     conn, db_type = get_db()
     cur = conn.cursor()
 
     if db_type == 'postgres':
         cur.execute("""
-            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-            VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
-        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl, expires_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+        """, (sender, data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), ttl_val, expires_at))
         msg_id = cur.fetchone()[0]
     else:
         cur.execute("""
-            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (data['sender'], data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), data.get('ttl', 0)))
+            INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (sender, data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), ttl_val, expires_at))
         msg_id = cur.lastrowid
 
     conn.commit()
@@ -1664,6 +1832,108 @@ def on_mafia_action(data):
             if len(room.day_votes) >= alive_count:
                 room.process_day()
                 broadcast_room_state(rid)
+
+
+@socketio.on('vote_poll')
+def on_vote_poll(data):
+    msg_id = data.get('msg_id')
+    opt_idx = data.get('option_idx')
+    user = data.get('user')
+    if msg_id is None or opt_idx is None or not user:
+        return
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("SELECT message FROM messages WHERE id = %s AND msg_type = 'poll'", (msg_id,))
+    else:
+        cur.execute("SELECT message FROM messages WHERE id = ? AND msg_type = 'poll'", (msg_id,))
+    row = cur.fetchone()
+    if row:
+        try:
+            poll_obj = json.loads(row[0])
+            votes = poll_obj.get('votes', {})
+            for k in list(votes.keys()):
+                if user in votes[k]:
+                    votes[k].remove(user)
+            key = str(opt_idx)
+            if key not in votes:
+                votes[key] = []
+            votes[key].append(user)
+            poll_obj['votes'] = votes
+            new_json = json.dumps(poll_obj, ensure_ascii=False)
+            if db_type == 'postgres':
+                cur.execute("UPDATE messages SET message = %s WHERE id = %s", (new_json, msg_id))
+            else:
+                cur.execute("UPDATE messages SET message = ? WHERE id = ?", (new_json, msg_id))
+            conn.commit()
+            emit('poll_updated', {'msg_id': msg_id, 'poll': poll_obj}, broadcast=True)
+        except Exception as e:
+            print("Poll vote error:", e)
+    conn.close()
+
+@app.route('/link_preview')
+def link_preview_route():
+    target_url = (request.args.get('url') or '').strip()
+    if not target_url.startswith(('http://', 'https://')):
+        return jsonify({'status': 'error'}), 400
+    try:
+        import re
+        req = urllib.request.Request(target_url, headers={'User-Agent': 'Mozilla/5.0 (compatible; SpeczvyazokBot/1.0)'})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            html_bytes = resp.read(65536)
+            page = html_bytes.decode('utf-8', errors='ignore')
+        title_m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', page, re.I) or re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
+        desc_m = re.search(r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']', page, re.I) or re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+        img_m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', page, re.I)
+        title = title_m.group(1).strip() if title_m else ''
+        desc = desc_m.group(1).strip() if desc_m else ''
+        img = img_m.group(1).strip() if img_m else ''
+        if not title and not desc:
+            return jsonify({'status': 'empty'})
+        return jsonify({'status': 'ok', 'title': title[:120], 'description': desc[:200], 'image': img})
+    except Exception:
+        return jsonify({'status': 'error'})
+
+def _get_runner_top(cur):
+    cur.execute("SELECT username, score FROM runner_scores ORDER BY score DESC LIMIT 10")
+    return [{'username': r[0], 'score': r[1]} for r in cur.fetchall()]
+
+@socketio.on('runner_get_leaderboard')
+def on_runner_get_leaderboard():
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    top = _get_runner_top(cur)
+    conn.close()
+    emit('runner_leaderboard_data', {'leaderboard': top})
+
+@socketio.on('runner_submit_score')
+def on_runner_submit_score(data):
+    user = (data.get('user') or '').strip()
+    score = int(data.get('score', 0) or 0)
+    if not user or score <= 0:
+        return
+    now = int(time.time())
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    if db_type == 'postgres':
+        cur.execute("""
+            INSERT INTO runner_scores (username, score, updated_at)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (username) DO UPDATE SET
+                score = GREATEST(runner_scores.score, EXCLUDED.score),
+                updated_at = EXCLUDED.updated_at
+        """, (user, score, now))
+    else:
+        cur.execute("SELECT score FROM runner_scores WHERE username = ?", (user,))
+        row = cur.fetchone()
+        if not row:
+            cur.execute("INSERT INTO runner_scores (username, score, updated_at) VALUES (?, ?, ?)", (user, score, now))
+        elif score > row[0]:
+            cur.execute("UPDATE runner_scores SET score = ?, updated_at = ? WHERE username = ?", (score, now, user))
+    conn.commit()
+    top = _get_runner_top(cur)
+    conn.close()
+    emit('runner_leaderboard_data', {'leaderboard': top}, broadcast=True)
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
