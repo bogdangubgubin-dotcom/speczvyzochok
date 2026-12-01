@@ -1123,7 +1123,24 @@
             applyLanguage(currentLang);
 
             const savedToken = localStorage.getItem('pychat_token');
-            if (savedToken) {
+            const savedUser = localStorage.getItem('pychat_user');
+            if (savedToken && savedUser) {
+                currentUser = savedUser;
+                document.getElementById('auth-screen').style.display = 'none';
+                document.getElementById('app-screen').style.display = 'flex';
+                document.getElementById('user-display').innerText = currentUser;
+                setAvatarElement(document.getElementById('my-avatar'), currentUser);
+                try {
+                    const cachedCh = JSON.parse(localStorage.getItem('pychat_channels_cache') || 'null');
+                    const cachedUs = JSON.parse(localStorage.getItem('pychat_users_cache') || 'null');
+                    if (cachedCh) renderChannelsList(cachedCh);
+                    if (cachedUs) renderUsersList(cachedUs);
+                } catch(e) {}
+                if (chatHistoryCache['#general']) {
+                    switchChat('#general', true);
+                }
+                socket.emit('login_token', { token: savedToken });
+            } else if (savedToken) {
                 socket.emit('login_token', { token: savedToken });
             }
 
@@ -1161,6 +1178,8 @@
         socket.on('session_expired', () => {
             localStorage.removeItem('pychat_token');
             localStorage.removeItem('pychat_user');
+            document.getElementById('app-screen').style.display = 'none';
+            document.getElementById('auth-screen').style.display = 'flex';
         });
 
         socket.on('auth_response', (data) => {
@@ -1198,9 +1217,19 @@
                 setAvatarElement(document.getElementById('my-avatar'), currentUser);
                 setAvatarElement(document.getElementById('profile-big-avatar'), currentUser);
 
-                socket.emit('get_channels');
-                socket.emit('get_users');
-                switchChat('#general');
+                if (data.channels) renderChannelsList(data.channels);
+                else socket.emit('get_channels');
+
+                if (data.users) renderUsersList(data.users);
+                else socket.emit('get_users');
+
+                if (data.init_history) {
+                    chatHistoryCache['#general'] = data.init_history;
+                    saveLocalChatCache('#general', data.init_history);
+                    switchChat('#general', true);
+                } else {
+                    switchChat('#general');
+                }
             } else {
                 document.getElementById('status').innerText = data.message;
             }
@@ -1590,8 +1619,24 @@
         }
 
         let chatHistoryCache = {};
+        try {
+            chatHistoryCache = JSON.parse(localStorage.getItem('pychat_hist_cache') || '{}');
+        } catch(e) { chatHistoryCache = {}; }
 
-        function switchChat(target) {
+        function saveLocalChatCache(target, data) {
+            try {
+                const lightMsgs = (data.messages || []).slice(-25).map(m => {
+                    if (m.msg && m.msg.length > 30000) {
+                        return { ...m, msg: JSON.stringify({ lazy: true, id: m.id }) };
+                    }
+                    return m;
+                });
+                chatHistoryCache[target] = { messages: lightMsgs, pinned_msg: data.pinned_msg || '' };
+                localStorage.setItem('pychat_hist_cache', JSON.stringify(chatHistoryCache));
+            } catch(e) {}
+        }
+
+        function switchChat(target, skipNetwork = false) {
             currentTarget = target;
             unreadCounts[target] = 0;
             const isGroup = target.startsWith('#');
@@ -1624,18 +1669,29 @@
                     : ((currentLang === 'en' ? 'Last seen: ' : 'Был(а): ') + (u.last_seen ? new Date(u.last_seen * 1000).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'recently') + ` • ${regStr}`);
             }
 
-            socket.emit('load_history', { user: currentUser, target: currentTarget });
+            if (!skipNetwork) {
+                socket.emit('load_history', { user: currentUser, target: currentTarget });
+            } else {
+                socket.emit('mark_read', { user: currentUser, target: currentTarget });
+            }
             socket.emit('update_current_chat', { user: currentUser, active_chat: currentTarget });
         }
 
         socket.on('history_loaded', (data) => {
-            chatHistoryCache[currentTarget] = data;
+            saveLocalChatCache(currentTarget, data);
             document.getElementById('messages').innerHTML = '';
             allLoadedMessages = {};
             data.messages.forEach(msg => appendMessage(msg));
             if (data.pinned_msg) showPinnedMsg(data.pinned_msg);
             else document.getElementById('pinned-bar').style.display = 'none';
             socket.emit('mark_read', { user: currentUser, target: currentTarget });
+        });
+
+        socket.on('media_item_loaded', (data) => {
+            if (allLoadedMessages[data.msg_id]) {
+                allLoadedMessages[data.msg_id].msg = data.msg;
+                appendMessage(allLoadedMessages[data.msg_id]);
+            }
         });
 
         function showPinnedMsg(txt) {
@@ -1665,14 +1721,15 @@
             socket.emit('get_users');
         }
 
-        socket.on('channels_list', (data) => {
+        function renderChannelsList(channels) {
+            try { localStorage.setItem('pychat_channels_cache', JSON.stringify(channels)); } catch(e) {}
             const list = document.getElementById('channels-list');
             list.innerHTML = '';
             channelsMap = {};
-            data.channels.forEach(ch => { channelsMap[ch.name] = ch; });
+            channels.forEach(ch => { channelsMap[ch.name] = ch; });
             updateGroupHeaderVisual(currentTarget);
 
-            const sorted = [...data.channels].sort((a,b) => pinnedChats.includes(b.name) - pinnedChats.includes(a.name));
+            const sorted = [...channels].sort((a,b) => pinnedChats.includes(b.name) - pinnedChats.includes(a.name));
             sorted.forEach(ch => {
                 const isPinned = pinnedChats.includes(ch.name);
                 const unread = unreadCounts[ch.name] || 0;
@@ -1700,9 +1757,10 @@
                 div.onclick = () => switchChat(ch.name);
                 list.appendChild(div);
             });
-        });
+        }
 
-        socket.on('users_list', (data) => {
+        function renderUsersList(users) {
+            try { localStorage.setItem('pychat_users_cache', JSON.stringify(users.map(u => ({...u, avatar: (u.avatar && u.avatar.length < 500) ? u.avatar : ''})))); } catch(e) {}
             const list = document.getElementById('users-list');
             list.innerHTML = '';
 
@@ -1713,7 +1771,7 @@
             savedDiv.onclick = () => switchChat(currentUser);
             list.appendChild(savedDiv);
 
-            const sortedUsers = [...data.users].sort((a,b) => pinnedChats.includes(b.username) - pinnedChats.includes(a.username));
+            const sortedUsers = [...users].sort((a,b) => pinnedChats.includes(b.username) - pinnedChats.includes(a.username));
 
             sortedUsers.forEach(u => {
                 if (u.avatar) userAvatarsMap[u.username] = u.avatar;
@@ -1755,7 +1813,10 @@
                 div.onclick = () => switchChat(u.username);
                 list.appendChild(div);
             });
-        });
+        }
+
+        socket.on('channels_list', (data) => renderChannelsList(data.channels));
+        socket.on('users_list', (data) => renderUsersList(data.users));
 
         function openUserInfoModal(uname) {
             document.getElementById('info-user-name').innerText = uname;
@@ -2217,7 +2278,21 @@
             let replyHtml = msg.reply_text ? `<div class="reply-preview-box">${escapeHtml(msg.reply_text)}</div>` : '';
             let contentHtml = `<span>${escapeHtml(msg.msg)}</span>`;
 
-            if (msg.msg_type === 'file') {
+            let isLazyMedia = false;
+            try {
+                if (['file', 'voice', 'video_note'].includes(msg.msg_type)) {
+                    const chk = JSON.parse(msg.msg);
+                    if (chk && chk.lazy) isLazyMedia = true;
+                }
+            } catch(e) {}
+
+            if (isLazyMedia) {
+                const labelMap = { file: '📎 Загрузка файла...', voice: '🎤 Загрузка голосового...', video_note: '📹 Загрузка видео...' };
+                contentHtml = `<span style="font-size:13px; color:var(--accent-bright); cursor:pointer;" onclick="socket.emit('load_media_item', {msg_id: ${msg.id}})">${labelMap[msg.msg_type] || '⏳ Загрузка медиа...'}</span>`;
+                if (!msg.is_temp) {
+                    setTimeout(() => socket.emit('load_media_item', { msg_id: msg.id }), 120);
+                }
+            } else if (msg.msg_type === 'file') {
                 try {
                     const fileData = JSON.parse(msg.msg);
                     const fileUrl = fileData.url ? fileData.url : `data:application/octet-stream;base64,${fileData.data}`;
@@ -2247,7 +2322,6 @@
                 } catch(e) {
                     mediaSrc = base64ToBlobUrl(msg.msg, 'video/mp4');
                 }
-                // Без #t=0.001 для blob: ссылок (на iOS Safari это ломает загрузку кадра)
                 contentHtml = `
                     <div class="video-note-wrap">
                         <video class="video-note" controls playsinline webkit-playsinline preload="auto" muted src="${mediaSrc}" onclick="event.stopPropagation(); openVideoLightbox('${mediaSrc}')"></video>
