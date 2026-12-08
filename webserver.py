@@ -2002,9 +2002,9 @@ def link_preview_route():
         with urllib.request.urlopen(req, timeout=4) as resp:
             html_bytes = resp.read(65536)
             page = html_bytes.decode('utf-8', errors='ignore')
-        title_m = re.search(r'<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']', page, re.I) or re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
-        desc_m = re.search(r'<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']', page, re.I) or re.search(r'<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']', page, re.I)
-        img_m = re.search(r'<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']', page, re.I)
+        title_m = re.search(r'<meta[^>]+property=[\x27"]og:title[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I) or re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
+        desc_m = re.search(r'<meta[^>]+property=[\x27"]og:description[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I) or re.search(r'<meta[^>]+name=[\x27"]description[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I)
+        img_m = re.search(r'<meta[^>]+property=[\x27"]og:image[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I)
         title = title_m.group(1).strip() if title_m else ''
         desc = desc_m.group(1).strip() if desc_m else ''
         img = img_m.group(1).strip() if img_m else ''
