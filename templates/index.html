@@ -821,6 +821,11 @@
             }
         };
 
+        
+        function jsIdArg(id) {
+            return (typeof id === 'number') ? String(id) : JSON.stringify(String(id));
+        }
+
         function escapeHtml(str) {
             if (!str) return '';
             return String(str)
@@ -2354,10 +2359,14 @@
 
         function formatRichText(rawText) {
             let safe = escapeHtml(rawText || '');
+            // Fenced code blocks ```...```
+            safe = safe.replace(/```([\s\S]*?)```/g, '<pre style="background:rgba(0,0,0,0.35); padding:8px 10px; border-radius:8px; font-family:monospace; font-size:12px; overflow-x:auto; margin:4px 0; border:1px solid rgba(255,255,255,0.08);"><code>$1</code></pre>');
             // Code inline `...`
             safe = safe.replace(/`([^`]+)`/g, '<code style="background:rgba(0,0,0,0.28); padding:1px 5px; border-radius:4px; font-family:monospace; font-size:12px;">$1</code>');
             // Bold **...**
             safe = safe.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+            // Strikethrough ~~...~~
+            safe = safe.replace(/~~([^~]+)~~/g, '<del style="opacity:0.75;">$1</del>');
             // Italic *...*
             safe = safe.replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, '$1<i>$2</i>');
             // Links
@@ -2412,7 +2421,7 @@
                     const pct = totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0;
                     const votedMe = voters.includes(currentUser);
                     htmlOut += `
-                        <div onclick="votePoll(${msgId}, ${idx})" style="position:relative; cursor:pointer; padding:7px 10px; margin-bottom:5px; border-radius:8px; border:1px solid ${votedMe ? 'var(--accent-bright)' : 'rgba(255,255,255,0.14)'}; overflow:hidden; background:rgba(0,0,0,0.2);">
+                        <div onclick="votePoll(${jsIdArg(msg.id)}, ${idx})" style="position:relative; cursor:pointer; padding:7px 10px; margin-bottom:5px; border-radius:8px; border:1px solid ${votedMe ? 'var(--accent-bright)' : 'rgba(255,255,255,0.14)'}; overflow:hidden; background:rgba(0,0,0,0.2);">
                             <div style="position:absolute; left:0; top:0; bottom:0; width:${pct}%; background:${votedMe ? 'rgba(62,153,232,0.35)' : 'rgba(255,255,255,0.08)'}; transition:width 0.25s;"></div>
                             <div style="position:relative; display:flex; justify-content:space-between; font-size:12px; font-weight:${votedMe ? '700' : '500'};">
                                 <span>${votedMe ? '✅ ' : ''}${escapeHtml(opt)}</span>
@@ -2557,11 +2566,11 @@
             try { reactionsObj = JSON.parse(msg.reactions || '{}'); } catch(e){}
             let reactionsHtml = '';
             for (const [emoji, users] of Object.entries(reactionsObj)) {
-                if (users.length > 0) reactionsHtml += `<span class="reaction-item" onclick="addReaction(${msg.id}, '${escapeHtml(emoji)}')">${escapeHtml(emoji)} ${users.length}</span>`;
+                if (users.length > 0) reactionsHtml += `<span class="reaction-item" onclick="addReaction(${jsIdArg(msg.id)}, '${escapeHtml(emoji)}')">${escapeHtml(emoji)} ${users.length}</span>`;
             }
 
-            let deleteBtn = (!msg.is_temp && (isMe || userRole === 'admin')) ? `<button class="action-btn" onclick="deleteMessage(${msg.id})">🗑️</button>` : '';
-            let editBtn = (!msg.is_temp && isMe && msg.msg_type === 'text') ? `<button class="action-btn" onclick="startEditMsg(${msg.id})">✏️</button>` : '';
+            let deleteBtn = (!msg.is_temp && (isMe || userRole === 'admin')) ? `<button class="action-btn" onclick="deleteMessage(${jsIdArg(msg.id)})">🗑️</button>` : '';
+            let editBtn = (!msg.is_temp && isMe && msg.msg_type === 'text') ? `<button class="action-btn" onclick="startEditMsg(${jsIdArg(msg.id)})">✏️</button>` : '';
 
             const avatarUrl = userAvatarsMap[msg.sender];
             let msgAvStyle = (avatarUrl && avatarUrl.length > 10) ? `background-image:url('${avatarUrl}')` : `background-color:${getAvatarColor(msg.sender)}`;
@@ -2571,10 +2580,10 @@
 
             let actionsHtml = msg.is_temp ? '' : `
                 <div class="msg-actions">
-                    <button class="action-btn" onclick="setReplyMsg(${msg.id})">↩️</button>
-                    <button class="action-btn" onclick="pinMsg(${msg.id})">📌</button>
-                    <button class="action-btn" onclick="addReaction(${msg.id}, '👍')">👍</button>
-                    <button class="action-btn" onclick="addReaction(${msg.id}, '❤️')">❤️</button>
+                    <button class="action-btn" onclick="setReplyMsg(${jsIdArg(msg.id)})">↩️</button>
+                    <button class="action-btn" onclick="pinMsg(${jsIdArg(msg.id)})">📌</button>
+                    <button class="action-btn" onclick="addReaction(${jsIdArg(msg.id)}, '👍')">👍</button>
+                    <button class="action-btn" onclick="addReaction(${jsIdArg(msg.id)}, '❤️')">❤️</button>
                     ${editBtn}
                     ${deleteBtn}
                 </div>
@@ -3511,6 +3520,23 @@
         socket.on('disconnect', (reason) => {
             if (reason === "io server disconnect" || reason === "transport close") {
                 socket.connect();
+            }
+        });
+
+        
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                closeLightbox();
+                closeUserInfoModal();
+                closeGalleryModal();
+                closeCreateGroupModal();
+                closeGroupInfoModal();
+                closeProfileModal();
+                closeAdminModal();
+                closeMafiaModal();
+                closeRunnerModal();
+                closePollModal();
+                document.getElementById('emoji-picker').style.display = 'none';
             }
         });
 
