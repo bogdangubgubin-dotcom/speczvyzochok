@@ -6,8 +6,10 @@ import time
 import json
 import random
 import base64
+import threading
 import urllib.request
 import urllib.parse
+from collections import deque
 import psycopg2
 from psycopg2 import pool
 from flask import Flask, render_template, request, jsonify
@@ -145,6 +147,16 @@ def _keepalive_db_loop():
                 conn.close()
             except Exception:
                 pass
+
+_keepalive_started = False
+_keepalive_lock = threading.Lock()
+
+def _start_keepalive_once():
+    global _keepalive_started
+    with _keepalive_lock:
+        if not _keepalive_started:
+            _keepalive_started = True
+            threading.Thread(target=_keepalive_db_loop, daemon=True).start()
 
 def _ensure_extra_schema(cur, conn, db_type):
     if db_type == 'postgres':
@@ -376,6 +388,7 @@ def init_db():
     conn.close()
 
 init_db()
+_start_keepalive_once()
 
 def _is_admin_user(username, role=None):
     if not username:
@@ -415,24 +428,77 @@ def create_session_token(username):
     conn.close()
     return token
 
-# --- СЕССИОННЫЙ УЧЕТ СОКЕТОВ ---
+# --- СЕССИОННЫЙ УЧЕТ СОКЕТОВ, АВТОРИЗАЦИЯ И АНТИСПАМ ---
 
 sid_to_user = {}
+_sid_lock = threading.Lock()
+
+RATE_LIMIT_MAX_EVENTS = 12
+RATE_LIMIT_WINDOW_SEC = 5.0
+_rate_limit_buckets = {}
+_rate_limit_lock = threading.Lock()
 
 def _bind_sid(username):
-    if username and getattr(request, 'sid', None):
-        sid_to_user[request.sid] = username
+    sid = getattr(request, 'sid', None)
+    if username and sid:
+        with _sid_lock:
+            sid_to_user[sid] = username
 
 def _unbind_sid():
     sid = getattr(request, 'sid', None)
-    if sid and sid in sid_to_user:
-        del sid_to_user[sid]
+    if sid:
+        with _sid_lock:
+            sid_to_user.pop(sid, None)
 
 def _authed_user(fallback=None):
     sid = getattr(request, 'sid', None)
-    if sid and sid in sid_to_user:
-        return sid_to_user[sid]
-    return None
+    if not sid:
+        return None
+    with _sid_lock:
+        return sid_to_user.get(sid)
+
+def _require_authed_user():
+    user = _authed_user()
+    if not user:
+        emit('auth_required', {'reason': 'unauthenticated'})
+        return None
+    return user
+
+def _check_rate_limit(key, max_msgs=RATE_LIMIT_MAX_EVENTS, window_sec=RATE_LIMIT_WINDOW_SEC):
+    now = time.monotonic()
+    with _rate_limit_lock:
+        bucket = _rate_limit_buckets.setdefault(key, deque())
+        while bucket and (now - bucket[0]) > window_sec:
+            bucket.popleft()
+        if len(bucket) >= max_msgs:
+            return False
+        bucket.append(now)
+        return True
+
+def _get_message_chat_rooms(msg_id):
+    """Возвращает список комнат (или пользователей) для адресной рассылки обновления сообщения."""
+    if not msg_id:
+        return []
+    conn, db_type = get_db()
+    cur = conn.cursor()
+    try:
+        if db_type == 'postgres':
+            cur.execute("SELECT sender, target FROM messages WHERE id = %s", (msg_id,))
+        else:
+            cur.execute("SELECT sender, target FROM messages WHERE id = ?", (msg_id,))
+        row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return []
+    sender, target = row[0], row[1]
+    if target and str(target).startswith('#'):
+        return [target]
+    rooms = []
+    for u in (sender, target):
+        if u and u not in rooms:
+            rooms.append(u)
+    return rooms
 
 # --- ЛОГИКА ИГРЫ "МАФИЯ" ---
 
@@ -561,6 +627,19 @@ user_active_chats = {}
 
 # --- WEB PUSH ---
 
+def _delete_stale_push_subscription(sub_raw):
+    try:
+        conn, db_type = get_db()
+        cur = conn.cursor()
+        if db_type == 'postgres':
+            cur.execute("DELETE FROM push_subscriptions WHERE subscription = %s", (sub_raw,))
+        else:
+            cur.execute("DELETE FROM push_subscriptions WHERE subscription = ?", (sub_raw,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
 def send_web_push(username, title, body):
     if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
         return
@@ -575,8 +654,9 @@ def send_web_push(username, title, body):
 
     payload = json.dumps({'title': title, 'body': body})
     for row in rows:
+        sub_raw = row[0]
         try:
-            sub_info = json.loads(row[0])
+            sub_info = json.loads(sub_raw)
             webpush(
                 subscription_info=sub_info,
                 data=payload,
@@ -585,8 +665,23 @@ def send_web_push(username, title, body):
                 ttl=86400,
                 headers={"Urgency": "high"}
             )
+        except WebPushException as e:
+            status_code = getattr(getattr(e, 'response', None), 'status_code', None)
+            if status_code in (404, 410):
+                _delete_stale_push_subscription(sub_raw)
+            print("Push Error:", e)
         except Exception as e:
             print("Push Error:", e)
+
+def _send_push_async(username, title, body):
+    """Отправляет Web Push в фоновом потоке, чтобы не задерживать доставку сообщения."""
+    def _worker():
+        try:
+            send_web_push(username, title, body)
+        except Exception as e:
+            print("Async Push Error:", e)
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 # --- ОБЛАЧНАЯ ЗАГРУЗКА МЕДИА (CLOUDINARY ЕСЛИ ЗАДАН) ---
 
@@ -723,7 +818,7 @@ def serve_sw():
 
 @socketio.on('connect')
 def on_connect():
-    pass
+    _start_keepalive_once()
 
 @socketio.on('disconnect')
 def on_disconnect():
@@ -755,17 +850,22 @@ def on_disconnect():
 
 @socketio.on('update_current_chat')
 def on_update_current_chat(data):
-    user = data.get('user')
-    active_chat = data.get('active_chat')
-    if user and active_chat:
+    user = _require_authed_user()
+    if not user:
+        return
+    active_chat = (data or {}).get('active_chat')
+    if active_chat:
         user_active_chats[user] = active_chat
 
 @socketio.on('save_push_subscription')
 def on_save_push_subscription(data):
-    username = data.get('user')
-    sub_json = json.dumps(data.get('subscription'))
-    if not username or not sub_json:
+    username = _require_authed_user()
+    if not username:
         return
+    sub = (data or {}).get('subscription')
+    if not sub:
+        return
+    sub_json = json.dumps(sub)
     conn, db_type = get_db()
     cur = conn.cursor()
     try:
@@ -820,11 +920,11 @@ def _format_msg_row(r):
         'reactions': r[7], 'ttl': r[8], 'is_read': r[9], 'is_edited': r[10]
     }
 
-def _fetch_history_payload(cur, db_type, user, target, before_id=None, limit=25):
+def _fetch_history_payload(cur, db_type, user, target, before_id=None, after_id=None, mode=None, limit=25):
     pinned_msg = ""
     now = int(time.time())
     if target.startswith('#'):
-        if not before_id:
+        if not before_id and not after_id:
             if db_type == 'postgres':
                 cur.execute("SELECT pinned_msg FROM channels WHERE name = %s", (target,))
             else:
@@ -832,6 +932,29 @@ def _fetch_history_payload(cur, db_type, user, target, before_id=None, limit=25)
             p_row = cur.fetchone()
             if p_row:
                 pinned_msg = p_row[0] or ""
+
+        if after_id:
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = %s AND id > %s AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id ASC LIMIT %s
+                """, (target, after_id, now, limit))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages WHERE target = ? AND id > ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id ASC LIMIT ?
+                """, (target, after_id, now, limit))
+            rows = cur.fetchall()
+            return {
+                'target': target,
+                'mode': mode or 'since',
+                'messages': [_format_msg_row(r) for r in rows],
+                'pinned_msg': pinned_msg,
+                'has_more': False,
+                'prepend': False
+            }
 
         if before_id:
             if db_type == 'postgres':
@@ -860,6 +983,33 @@ def _fetch_history_payload(cur, db_type, user, target, before_id=None, limit=25)
                     ORDER BY id DESC LIMIT ?
                 """, (target, now, limit + 1))
     else:
+        if after_id:
+            if db_type == 'postgres':
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = %s AND target = %s) OR (sender = %s AND target = %s))
+                      AND id > %s AND (expires_at = 0 OR expires_at IS NULL OR expires_at > %s)
+                    ORDER BY id ASC LIMIT %s
+                """, (user, target, target, user, after_id, now, limit))
+            else:
+                cur.execute("""
+                    SELECT id, sender, target, message, msg_type, reply_to, reply_text, reactions, ttl, is_read, is_edited
+                    FROM messages
+                    WHERE ((sender = ? AND target = ?) OR (sender = ? AND target = ?))
+                      AND id > ? AND (expires_at = 0 OR expires_at IS NULL OR expires_at > ?)
+                    ORDER BY id ASC LIMIT ?
+                """, (user, target, target, user, after_id, now, limit))
+            rows = cur.fetchall()
+            return {
+                'target': target,
+                'mode': mode or 'since',
+                'messages': [_format_msg_row(r) for r in rows],
+                'pinned_msg': pinned_msg,
+                'has_more': False,
+                'prepend': False
+            }
+
         if before_id:
             if db_type == 'postgres':
                 cur.execute("""
@@ -899,6 +1049,8 @@ def _fetch_history_payload(cur, db_type, user, target, before_id=None, limit=25)
     has_more = len(fetched) > limit
     rows = list(reversed(fetched[:limit]))
     return {
+        'target': target,
+        'mode': mode or ('prepend' if before_id else 'latest'),
         'messages': [_format_msg_row(r) for r in rows],
         'pinned_msg': pinned_msg,
         'has_more': has_more,
@@ -961,8 +1113,8 @@ def _complete_login(username, role, avatar, lang, region, token=None):
 
 @socketio.on('login')
 def on_login(data):
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+    username = (data or {}).get('username', '').strip()
+    password = (data or {}).get('password', '').strip()
     conn, db_type = get_db()
     cur = conn.cursor()
 
@@ -987,8 +1139,9 @@ def on_login(data):
 
 @socketio.on('login_token')
 def on_login_token(data):
-    token = data.get('token', '').strip()
+    token = ((data or {}).get('token') or '').strip()
     if not token:
+        emit('auth_required', {'reason': 'missing_token'})
         return
     conn, db_type = get_db()
     cur = conn.cursor()
@@ -1015,7 +1168,7 @@ def on_login_token(data):
 
 @socketio.on('logout_all_sessions')
 def on_logout_all_sessions(data=None):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
     conn, db_type = get_db()
@@ -1031,7 +1184,7 @@ def on_logout_all_sessions(data=None):
 @socketio.on('logout_token')
 def on_logout_token(data):
     _unbind_sid()
-    token = data.get('token', '').strip()
+    token = ((data or {}).get('token') or '').strip()
     if not token:
         return
     conn, db_type = get_db()
@@ -1045,8 +1198,8 @@ def on_logout_token(data):
 
 @socketio.on('register')
 def on_register(data):
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+    username = ((data or {}).get('username') or '').strip()
+    password = ((data or {}).get('password') or '').strip()
     if not username or not password:
         return
     pwd_hash, salt = hash_password(password)
@@ -1069,10 +1222,10 @@ def on_register(data):
 
 @socketio.on('change_language')
 def on_change_language(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    lang = data.get('language', 'ru')
+    lang = (data or {}).get('language', 'ru')
     if lang not in ('ru', 'en'):
         lang = 'ru'
     conn, db_type = get_db()
@@ -1089,10 +1242,10 @@ def on_change_language(data):
 
 @socketio.on('change_region')
 def on_change_region(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    region = data.get('region', 'auto')
+    region = (data or {}).get('region', 'auto')
     allowed_regions = {'auto', 'ua', 'eu', 'pl', 'de', 'us', 'asia'}
     if region not in allowed_regions:
         region = 'auto'
@@ -1111,7 +1264,10 @@ def on_change_region(data):
 
 @socketio.on('join_call')
 def handle_join_call(data):
-    room_id = data.get('roomId', 'default-room')
+    user = _require_authed_user()
+    if not user:
+        return
+    room_id = (data or {}).get('roomId', 'default-room')
     sid = request.sid
     join_room(room_id)
     if room_id not in call_rooms:
@@ -1120,20 +1276,26 @@ def handle_join_call(data):
     if sid not in call_rooms[room_id]:
         call_rooms[room_id].append(sid)
     emit('current_room_users', {'users': existing_users})
-    emit('user_joined_call', {'sid': sid}, room=room_id, include_self=False)
+    emit('user_joined_call', {'sid': sid, 'user': user}, room=room_id, include_self=False)
 
 @socketio.on('signal_to_peer')
 def handle_signal_to_peer(data):
-    target_sid = data.get('targetSid')
+    user = _require_authed_user()
+    if not user:
+        return
+    target_sid = (data or {}).get('targetSid')
     if target_sid:
         emit('signal_from_peer', {
             'senderSid': request.sid,
-            'signal': data.get('signal')
+            'signal': (data or {}).get('signal')
         }, room=target_sid)
 
 @socketio.on('leave_call')
 def handle_leave_call(data):
-    room_id = data.get('roomId', 'default-room')
+    user = _require_authed_user()
+    if not user:
+        return
+    room_id = (data or {}).get('roomId', 'default-room')
     sid = request.sid
     leave_room(room_id)
     if room_id in call_rooms and sid in call_rooms[room_id]:
@@ -1144,21 +1306,24 @@ def handle_leave_call(data):
 
 @socketio.on('call_start')
 def on_call_start(data):
-    caller = _authed_user()
+    caller = _require_authed_user()
     if not caller:
         return
-    target = data.get('target')
-    is_video = bool(data.get('isVideo', False))
-    room_id = data.get('roomId', f"call_{min(caller, target)}_{max(caller, target)}")
+    payload = data or {}
+    target = payload.get('target')
+    if not target:
+        return
+    is_video = bool(payload.get('isVideo', False))
+    room_id = payload.get('roomId', f"call_{min(caller, target)}_{max(caller, target)}")
 
     push_title = f"📹 Входящий видеозвонок от {caller}" if is_video else f"📞 Входящий звонок от {caller}"
-    send_web_push(target, push_title, "Нажмите, чтобы ответить на звонок")
+    _send_push_async(target, push_title, "Нажмите, чтобы ответить на звонок")
 
     call_payload = {
         'caller': caller,
         'target': target,
         'roomId': room_id,
-        'offer': data.get('offer'),
+        'offer': payload.get('offer'),
         'isVideo': is_video
     }
 
@@ -1191,24 +1356,36 @@ def on_call_start(data):
 
 @socketio.on('call_signal')
 def on_call_signal(data):
-    target = data.get('target')
+    caller = _require_authed_user()
+    if not caller:
+        return
+    payload = dict(data or {})
+    payload['sender'] = caller
+    target = payload.get('target')
     if target:
-        emit('call_signal', data, room=target)
+        emit('call_signal', payload, room=target)
 
 @socketio.on('call_accept')
 def on_call_accept(data):
-    target = data.get('target')
+    accepter = _require_authed_user()
+    if not accepter:
+        return
+    payload = dict(data or {})
+    payload['accepted_by'] = accepter
+    target = payload.get('target')
     if target:
-        emit('call_accepted', data, room=target)
+        emit('call_accepted', payload, room=target)
 
 @socketio.on('call_end')
 def on_call_end(data):
-    target = data.get('target')
-    caller = _authed_user()
+    caller = _require_authed_user()
+    if not caller:
+        return
+    payload = dict(data or {})
+    target = payload.get('target')
     if target:
-        emit('call_ended', data, room=target)
-    if caller:
-        emit('call_ended', data, room=caller)
+        emit('call_ended', payload, room=target)
+    emit('call_ended', payload, room=caller)
 
 # --- ГРУППЫ / КАНАЛЫ И ПОЛЬЗОВАТЕЛИ ---
 
@@ -1249,16 +1426,17 @@ def get_all_channels(force=False):
 
 @socketio.on('create_channel')
 def on_create_channel(data):
-    creator = _authed_user()
+    creator = _require_authed_user()
     if not creator:
         return
-    ch_name = (data.get('name') or '').strip()
+    payload = data or {}
+    ch_name = (payload.get('name') or '').strip()
     if not ch_name:
         return
     if not ch_name.startswith('#'):
         ch_name = '#' + ch_name
-    desc = (data.get('description') or '').strip()
-    init_members = [m for m in (data.get('members') or []) if isinstance(m, str) and m.strip()]
+    desc = (payload.get('description') or '').strip()
+    init_members = [m for m in (payload.get('members') or []) if isinstance(m, str) and m.strip()]
     if creator not in init_members:
         init_members.insert(0, creator)
     members_json = json.dumps(init_members, ensure_ascii=False)
@@ -1291,7 +1469,12 @@ def on_get_channels():
 
 @socketio.on('get_group_info')
 def on_get_group_info(data):
-    name = data.get('name', '')
+    user = _require_authed_user()
+    if not user:
+        return
+    name = (data or {}).get('name', '')
+    if not name:
+        return
     conn, db_type = get_db()
     cur = conn.cursor()
     if db_type == 'postgres':
@@ -1324,17 +1507,18 @@ def on_get_group_info(data):
 
 @socketio.on('update_group_settings')
 def on_update_group_settings(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    old_name = (data.get('old_name') or '').strip()
-    new_name = (data.get('new_name') or old_name).strip()
+    payload = data or {}
+    old_name = (payload.get('old_name') or '').strip()
+    new_name = (payload.get('new_name') or old_name).strip()
     if new_name and not new_name.startswith('#'):
         new_name = '#' + new_name
     if old_name == '#general':
         new_name = '#general'
-    desc = (data.get('description') or '').strip()
-    avatar = data.get('avatar')
+    desc = (payload.get('description') or '').strip()
+    avatar = payload.get('avatar')
 
     conn, db_type = get_db()
     cur = conn.cursor()
@@ -1388,12 +1572,13 @@ def on_update_group_settings(data):
 
 @socketio.on('group_member_action')
 def on_group_member_action(data):
-    actor = _authed_user()
+    actor = _require_authed_user()
     if not actor:
         return
-    group_name = data.get('group_name', '')
-    target_user = data.get('target_user', '')
-    action = data.get('action', '')
+    payload = data or {}
+    group_name = payload.get('group_name', '')
+    target_user = payload.get('target_user', '')
+    action = payload.get('action', '')
 
     conn, db_type = get_db()
     cur = conn.cursor()
@@ -1450,10 +1635,10 @@ def on_group_member_action(data):
 
 @socketio.on('delete_group')
 def on_delete_group(data):
-    actor = _authed_user()
+    actor = _require_authed_user()
     if not actor:
         return
-    group_name = data.get('group_name', '')
+    group_name = (data or {}).get('group_name', '')
     if not group_name or group_name == '#general':
         return
     conn, db_type = get_db()
@@ -1478,8 +1663,8 @@ def on_delete_group(data):
 
 @socketio.on('admin_get_users')
 def on_admin_get_users():
-    actor = _authed_user()
-    if not _is_admin_user(actor):
+    actor = _require_authed_user()
+    if not actor or not _is_admin_user(actor):
         return
     conn, db_type = get_db()
     cur = conn.cursor()
@@ -1490,11 +1675,12 @@ def on_admin_get_users():
 
 @socketio.on('admin_change_role')
 def on_admin_change_role(data):
-    actor = _authed_user()
-    if not _is_admin_user(actor):
+    actor = _require_authed_user()
+    if not actor or not _is_admin_user(actor):
         return
-    target_user = (data.get('target_user') or '').strip()
-    new_role = data.get('role')
+    payload = data or {}
+    target_user = (payload.get('target_user') or '').strip()
+    new_role = payload.get('role')
     if not target_user or new_role not in ('user', 'admin'):
         return
     conn, db_type = get_db()
@@ -1509,10 +1695,10 @@ def on_admin_change_role(data):
 
 @socketio.on('admin_delete_user')
 def on_admin_delete_user(data):
-    actor = _authed_user()
-    if not _is_admin_user(actor):
+    actor = _require_authed_user()
+    if not actor or not _is_admin_user(actor):
         return
-    target_user = (data.get('target_user') or '').strip()
+    target_user = ((data or {}).get('target_user') or '').strip()
     if not target_user or target_user == actor:
         return
     conn, db_type = get_db()
@@ -1527,10 +1713,10 @@ def on_admin_delete_user(data):
 
 @socketio.on('update_avatar')
 def on_update_avatar(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    avatar = data.get('avatar', '')
+    avatar = (data or {}).get('avatar', '')
     if not avatar:
         return
     cloud_url = upload_to_cloudinary(avatar, "image")
@@ -1549,11 +1735,12 @@ def on_update_avatar(data):
 
 @socketio.on('change_password')
 def on_change_password(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    old_p = data.get('old_pass', '')
-    new_p = data.get('new_pass', '')
+    payload = data or {}
+    old_p = payload.get('old_pass', '')
+    new_p = payload.get('new_pass', '')
     if not old_p or not new_p:
         return
     conn, db_type = get_db()
@@ -1601,19 +1788,26 @@ def on_get_users(broadcast_all=False):
 
 @socketio.on('user_typing')
 def on_user_typing(data):
-    sender = _authed_user()
+    sender = _require_authed_user()
     if not sender:
         return
-    data['sender'] = sender
-    emit('display_typing', data, room=data['target'], include_self=False)
+    payload = dict(data or {})
+    target = payload.get('target')
+    if not target:
+        return
+    payload['sender'] = sender
+    emit('display_typing', payload, room=target, include_self=False)
 
 @socketio.on('pin_msg')
 def on_pin_msg(data):
-    actor = _authed_user()
+    actor = _require_authed_user()
     if not actor:
         return
-    target = data.get('target', '')
-    msg = data.get('msg', '')
+    payload = data or {}
+    target = payload.get('target', '')
+    msg = payload.get('msg', '')
+    if not target:
+        return
     if target.startswith('#'):
         conn, db_type = get_db()
         cur = conn.cursor()
@@ -1633,14 +1827,20 @@ def on_pin_msg(data):
             cur.execute("UPDATE channels SET pinned_msg = ? WHERE name = ?", (msg, target))
         conn.commit()
         conn.close()
-    emit('update_pinned', {'target': target, 'msg': msg}, broadcast=True)
+        emit('update_pinned', {'target': target, 'msg': msg}, room=target)
+    else:
+        emit('update_pinned', {'target': target, 'msg': msg}, room=actor)
+        if target != actor:
+            emit('update_pinned', {'target': target, 'msg': msg}, room=target)
 
 @socketio.on('mark_read')
 def on_mark_read(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    target = data.get('target')
+    target = (data or {}).get('target')
+    if not target:
+        return
     conn, db_type = get_db()
     cur = conn.cursor()
     if db_type == 'postgres':
@@ -1655,22 +1855,31 @@ def on_mark_read(data):
 
 @socketio.on('load_history')
 def on_load_history(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    target = data.get('target')
-    before_id = data.get('before_id')
+    payload = data or {}
+    target = (payload.get('target') or '#general').strip()
+    before_id = payload.get('before_id')
+    after_id = payload.get('after_id')
+    mode = payload.get('mode')
     if target.startswith('#'):
         join_room(target)
     conn, db_type = get_db()
     cur = conn.cursor()
-    payload = _fetch_history_payload(cur, db_type, user, target, before_id=before_id)
+    res = _fetch_history_payload(
+        cur, db_type, user, target,
+        before_id=before_id, after_id=after_id, mode=mode
+    )
     conn.close()
-    emit('history_loaded', payload)
+    emit('history_loaded', res)
 
 @socketio.on('load_media_item')
 def on_load_media_item(data):
-    msg_id = data.get('msg_id')
+    user = _require_authed_user()
+    if not user:
+        return
+    msg_id = (data or {}).get('msg_id')
     if not msg_id:
         return
     conn, db_type = get_db()
@@ -1684,30 +1893,35 @@ def on_load_media_item(data):
     if row:
         emit('media_item_loaded', {'msg_id': row[0], 'msg': row[1], 'msg_type': row[2]})
 
-_rate_limit_buckets = {}
-
-def _check_rate_limit(user, max_msgs=6, window_sec=3.0):
-    now = time.time()
-    bucket = _rate_limit_buckets.get(user, [])
-    bucket = [t for t in bucket if now - t < window_sec]
-    if len(bucket) >= max_msgs:
-        _rate_limit_buckets[user] = bucket
-        return False
-    bucket.append(now)
-    _rate_limit_buckets[user] = bucket
-    return True
-
 @socketio.on('send_msg')
 def on_send_msg(data):
-    sender = _authed_user()
+    sender = _require_authed_user()
     if not sender:
         return
-    data['sender'] = sender
-    if not _check_rate_limit(sender):
-        emit('rate_limited', {'message': 'Слишком много сообщений! Подождите пару секунд.'})
+    payload = dict(data or {})
+    payload['sender'] = sender
+    client_msg_id = payload.get('client_msg_id')
+    raw_msg = payload.get('msg')
+    text_for_rate = raw_msg if isinstance(raw_msg, str) else ''
+
+    if not _check_rate_limit(f"msg:{sender}"):
+        emit('rate_limited', {
+            'message': 'Слишком много сообщений! Подождите пару секунд.',
+            'client_msg_id': client_msg_id,
+            'text': text_for_rate
+        })
         return
 
-    ttl_val = int(data.get('ttl', 0) or 0)
+    target = (payload.get('target') or '#general').strip()
+    if not target:
+        return
+    payload['target'] = target
+
+    if isinstance(raw_msg, str) and len(raw_msg) > 4000 and payload.get('msg_type', 'text') == 'text':
+        raw_msg = raw_msg[:4000]
+        payload['msg'] = raw_msg
+
+    ttl_val = int(payload.get('ttl', 0) or 0)
     expires_at = (int(time.time()) + ttl_val) if ttl_val > 0 else 0
 
     conn, db_type = get_db()
@@ -1717,50 +1931,56 @@ def on_send_msg(data):
         cur.execute("""
             INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl, expires_at)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
-        """, (sender, data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), ttl_val, expires_at))
+        """, (sender, target, raw_msg, payload.get('msg_type', 'text'), payload.get('reply_to'), payload.get('reply_text', ''), ttl_val, expires_at))
         msg_id = cur.fetchone()[0]
     else:
         cur.execute("""
             INSERT INTO messages (sender, target, message, msg_type, reply_to, reply_text, ttl, expires_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (sender, data['target'], data['msg'], data.get('msg_type', 'text'), data.get('reply_to'), data.get('reply_text', ''), ttl_val, expires_at))
+        """, (sender, target, raw_msg, payload.get('msg_type', 'text'), payload.get('reply_to'), payload.get('reply_text', ''), ttl_val, expires_at))
         msg_id = cur.lastrowid
 
     conn.commit()
     conn.close()
 
-    data['id'] = msg_id
-    data['is_read'] = 0
-    data['is_edited'] = 0
-    target = data['target']
+    payload['id'] = msg_id
+    payload['is_read'] = 0
+    payload['is_edited'] = 0
+
+    emit('msg_ack', {
+        'client_msg_id': client_msg_id,
+        'id': msg_id,
+        'target': target
+    })
 
     if target.startswith('#'):
-        emit('new_msg', data, room=target)
+        emit('new_msg', payload, room=target)
     else:
-        emit('new_msg', data, room=target)
+        emit('new_msg', payload, room=target)
         if sender != target:
-            emit('new_msg', data, room=sender)
+            emit('new_msg', payload, room=sender)
 
         recipient_active_chat = user_active_chats.get(target)
         if recipient_active_chat != sender:
-            display_text = data['msg']
-            if data.get('msg_type') == 'voice':
+            display_text = payload.get('msg') or ''
+            if payload.get('msg_type') == 'voice':
                 display_text = '🎤 Голосовое сообщение'
-            elif data.get('msg_type') == 'video_note':
+            elif payload.get('msg_type') == 'video_note':
                 display_text = '📹 Видео-сообщение'
-            elif data.get('msg_type') == 'sticker':
+            elif payload.get('msg_type') == 'sticker':
                 display_text = '🎨 Стикер'
-            elif data.get('msg_type') == 'file':
+            elif payload.get('msg_type') == 'file':
                 display_text = '📁 Файл'
-            send_web_push(target, f"Сообщение от {sender}", display_text)
+            _send_push_async(target, f"Сообщение от {sender}", str(display_text)[:140])
 
 @socketio.on('edit_msg')
 def on_edit_msg(data):
-    actor = _authed_user()
+    actor = _require_authed_user()
     if not actor:
         return
-    msg_id = data.get('msg_id')
-    new_text = data.get('new_text', '')
+    payload = data or {}
+    msg_id = payload.get('msg_id')
+    new_text = payload.get('new_text', '')
     if not msg_id or not new_text:
         return
     conn, db_type = get_db()
@@ -1779,15 +1999,18 @@ def on_edit_msg(data):
         cur.execute("UPDATE messages SET message = ?, is_edited = 1 WHERE id = ?", (new_text, msg_id))
     conn.commit()
     conn.close()
-    emit('msg_edited', {'msg_id': msg_id, 'new_text': new_text}, broadcast=True)
+    rooms = _get_message_chat_rooms(msg_id)
+    for r in rooms:
+        emit('msg_edited', {'msg_id': msg_id, 'new_text': new_text}, room=r)
 
 @socketio.on('add_reaction')
 def on_add_reaction(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    msg_id = data.get('msg_id')
-    emoji = data.get('emoji')
+    payload = data or {}
+    msg_id = payload.get('msg_id')
+    emoji = payload.get('emoji')
     if not msg_id or not emoji:
         return
     conn, db_type = get_db()
@@ -1813,18 +2036,21 @@ def on_add_reaction(data):
             cur.execute("UPDATE messages SET reactions = ? WHERE id = ?", (json.dumps(reactions), msg_id))
         conn.commit()
         conn.close()
-        emit('update_msg_reactions', {'msg_id': msg_id, 'reactions': reactions}, broadcast=True)
+        rooms = _get_message_chat_rooms(msg_id)
+        for r in rooms:
+            emit('update_msg_reactions', {'msg_id': msg_id, 'reactions': reactions}, room=r)
     else:
         conn.close()
 
 @socketio.on('delete_msg')
 def on_delete_msg(data):
-    actor = _authed_user()
+    actor = _require_authed_user()
     if not actor:
         return
-    msg_id = data.get('msg_id')
+    msg_id = (data or {}).get('msg_id')
     if not msg_id:
         return
+    rooms = _get_message_chat_rooms(msg_id)
     conn, db_type = get_db()
     cur = conn.cursor()
     if db_type == 'postgres':
@@ -1841,28 +2067,37 @@ def on_delete_msg(data):
         cur.execute("DELETE FROM messages WHERE id = ?", (msg_id,))
     conn.commit()
     conn.close()
-    emit('msg_deleted', {'msg_id': msg_id}, broadcast=True)
+    for r in rooms:
+        emit('msg_deleted', {'msg_id': msg_id}, room=r)
 
 # --- СОБЫТИЯ ИГРЫ «МАФИЯ» ---
 
 @socketio.on('webrtc_join')
 def on_webrtc_join(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    room_id = data.get('room_id')
+    room_id = (data or {}).get('room_id')
+    if not room_id:
+        return
     join_room(room_id)
     emit('webrtc_user_joined', {'user': user, 'sid': request.sid}, room=room_id, include_self=False)
 
 @socketio.on('webrtc_signal')
 def on_webrtc_signal(data):
-    target_sid = data.get('target_sid')
-    data['sender_sid'] = request.sid
+    user = _require_authed_user()
+    if not user:
+        return
+    payload = dict(data or {})
+    target_sid = payload.get('target_sid')
+    payload['sender_sid'] = request.sid
     if target_sid:
-        emit('webrtc_signal', data, room=target_sid)
+        emit('webrtc_signal', payload, room=target_sid)
 
 def broadcast_room_state(room_id):
-    room = mafia_rooms[room_id]
+    room = mafia_rooms.get(room_id)
+    if not room:
+        return
     emit('mafia_room_update', {
         'room_id': room.room_id,
         'name': room.name,
@@ -1881,14 +2116,19 @@ def on_mafia_get_rooms():
 
 @socketio.on('mafia_get_room_state')
 def on_mafia_get_room_state(data):
-    broadcast_room_state(data['room_id'])
+    user = _require_authed_user()
+    if not user:
+        return
+    room_id = (data or {}).get('room_id')
+    if room_id in mafia_rooms:
+        broadcast_room_state(room_id)
 
 @socketio.on('mafia_join')
 def on_mafia_join(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    rid = data.get('room_id')
+    rid = (data or {}).get('room_id')
     room = mafia_rooms.get(rid)
     if room and room.add_player(user):
         room.logs.append(f"Игрок **{user}** занял место.")
@@ -1896,10 +2136,10 @@ def on_mafia_join(data):
 
 @socketio.on('mafia_leave')
 def on_mafia_leave(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    rid = data.get('room_id')
+    rid = (data or {}).get('room_id')
     room = mafia_rooms.get(rid)
     if room and room.remove_player(user):
         room.logs.append(f"Игрок **{user}** покинул место.")
@@ -1907,10 +2147,10 @@ def on_mafia_leave(data):
 
 @socketio.on('mafia_start')
 def on_mafia_start(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    rid = data.get('room_id')
+    rid = (data or {}).get('room_id')
     room = mafia_rooms.get(rid)
     if not room or user not in room.players:
         return
@@ -1920,15 +2160,16 @@ def on_mafia_start(data):
 
 @socketio.on('mafia_action')
 def on_mafia_action(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    rid = data.get('room_id')
+    payload = data or {}
+    rid = payload.get('room_id')
     room = mafia_rooms.get(rid)
     if not room or user not in room.players or not room.players[user]['alive']:
         return
-    target = data.get('target')
-    act = data.get('action')
+    target = payload.get('target')
+    act = payload.get('action')
     if target not in room.players:
         return
 
@@ -1950,13 +2191,15 @@ def on_mafia_action(data):
 
 @socketio.on('vote_poll')
 def on_vote_poll(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    msg_id = data.get('msg_id')
-    opt_idx = data.get('option_idx')
+    payload = data or {}
+    msg_id = payload.get('msg_id')
+    opt_idx = payload.get('option_idx')
     if msg_id is None or opt_idx is None:
         return
+    rooms = _get_message_chat_rooms(msg_id)
     conn, db_type = get_db()
     cur = conn.cursor()
     if db_type == 'postgres':
@@ -1986,7 +2229,8 @@ def on_vote_poll(data):
             else:
                 cur.execute("UPDATE messages SET message = ? WHERE id = ?", (new_json, msg_id))
             conn.commit()
-            emit('poll_updated', {'msg_id': msg_id, 'poll': poll_obj}, broadcast=True)
+            for r in rooms:
+                emit('poll_updated', {'msg_id': msg_id, 'poll': poll_obj}, room=r)
         except Exception as e:
             print("Poll vote error:", e)
     conn.close()
@@ -2002,9 +2246,9 @@ def link_preview_route():
         with urllib.request.urlopen(req, timeout=4) as resp:
             html_bytes = resp.read(65536)
             page = html_bytes.decode('utf-8', errors='ignore')
-        title_m = re.search(r'<meta[^>]+property=[\x27"]og:title[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I) or re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
-        desc_m = re.search(r'<meta[^>]+property=[\x27"]og:description[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I) or re.search(r'<meta[^>]+name=[\x27"]description[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I)
-        img_m = re.search(r'<meta[^>]+property=[\x27"]og:image[\x27"][^>]+content=[\x27"]([^\x27"]+)[\x27"]', page, re.I)
+        title_m = re.search(r'<meta[^>]+property=['"]og:title['"][^>]+content=['"]([^'"]+)['"]', page, re.I) or re.search(r'<title[^>]*>([^<]+)</title>', page, re.I)
+        desc_m = re.search(r'<meta[^>]+property=['"]og:description['"][^>]+content=['"]([^'"]+)['"]', page, re.I) or re.search(r'<meta[^>]+name=['"]description['"][^>]+content=['"]([^'"]+)['"]', page, re.I)
+        img_m = re.search(r'<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]', page, re.I)
         title = title_m.group(1).strip() if title_m else ''
         desc = desc_m.group(1).strip() if desc_m else ''
         img = img_m.group(1).strip() if img_m else ''
@@ -2028,10 +2272,10 @@ def on_runner_get_leaderboard():
 
 @socketio.on('runner_submit_score')
 def on_runner_submit_score(data):
-    user = _authed_user()
+    user = _require_authed_user()
     if not user:
         return
-    score = int(data.get('score', 0) or 0)
+    score = int((data or {}).get('score', 0) or 0)
     if score <= 0:
         return
     now = int(time.time())
@@ -2058,5 +2302,6 @@ def on_runner_submit_score(data):
     emit('runner_leaderboard_data', {'leaderboard': top}, broadcast=True)
 
 if __name__ == '__main__':
+    _start_keepalive_once()
     port = int(os.environ.get('PORT', 5000))
-    socketio.run(app, host='0.0.0.0', port=port, allow_unsafe_werkzeug=True)
+    socketio.run(app, host='0.0.0.0', port=port, allow_unsafe_werkzeug=True
