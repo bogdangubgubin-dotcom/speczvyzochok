@@ -118,7 +118,8 @@
         .msg-me .msg-status { color: #7cc4fa; }
         .msg-other .msg-status { color: var(--text-muted); }
 
-        .msg-actions { display: none; position: absolute; top: -28px; right: 0; background: var(--panel-elevated); border-radius: 12px; padding: 3px 8px; gap: 6px; border: 1px solid var(--panel-border); z-index: 50; box-shadow: 0 4px 12px rgba(0,0,0,0.4); }
+        .msg-actions { display: none; position: absolute; top: -30px; right: 0; max-width: calc(100vw - 24px); background: var(--panel-elevated); border-radius: 12px; padding: 3px 8px; gap: 6px; border: 1px solid var(--panel-border); z-index: 50; box-shadow: 0 4px 12px rgba(0,0,0,0.4); white-space: nowrap; flex-wrap: nowrap; }
+        .msg-actions.below { top: auto; bottom: -30px; }
         .message:hover .msg-actions, .message:focus .msg-actions, .message.active-touch .msg-actions { display: flex; }
         .action-btn { cursor: pointer; font-size: 13px; padding: 2px 4px; color: var(--text-color); border: none; background: transparent; margin: 0; width: auto; }
         .action-btn:hover { transform: scale(1.2); }
@@ -2436,6 +2437,49 @@
             }
         }
 
+                function positionMsgActions(msgElem) {
+            if (!msgElem) return;
+            const actions = msgElem.querySelector('.msg-actions');
+            if (!actions) return;
+
+            actions.style.left = '';
+            actions.style.right = '0';
+            actions.style.transform = '';
+            actions.classList.remove('below');
+
+            const container = document.getElementById('messages') || msgElem.parentElement;
+            const cRect = container ? container.getBoundingClientRect() : {
+                left: 0,
+                right: window.innerWidth,
+                top: 0,
+                bottom: window.innerHeight
+            };
+            const pad = 8;
+            const minLeft = Math.max(pad, cRect.left + pad);
+            const maxRight = Math.min(window.innerWidth - pad, cRect.right - pad);
+            const minTop = Math.max(pad, cRect.top + pad);
+
+            const mRect = msgElem.getBoundingClientRect();
+            const aRect = actions.getBoundingClientRect();
+
+            // Если сообщение у верхнего края контейнера и панель не помещается сверху — ставим вниз
+            if (aRect.top < minTop && (mRect.bottom + aRect.height + 6) < (cRect.bottom - pad)) {
+                actions.classList.add('below');
+            }
+
+            // Проверяем горизонтальные границы контейнера сообщений
+            const curRect = actions.getBoundingClientRect();
+            let shiftX = 0;
+            if (curRect.left < minLeft) {
+                shiftX = minLeft - curRect.left;
+            } else if (curRect.right > maxRight) {
+                shiftX = maxRight - curRect.right;
+            }
+            if (shiftX !== 0) {
+                actions.style.transform = `translateX(${Math.round(shiftX)}px)`;
+            }
+        }
+
         function appendMessage(msg, targetContainer = null) {
             if (!msg.is_temp) {
                 allLoadedMessages[msg.id] = msg;
@@ -2605,10 +2649,12 @@
                 attachLinkPreview(div, msg.msg);
             }
 
+            div.addEventListener('mouseenter', () => positionMsgActions(div));
             div.addEventListener('click', (e) => {
                 e.stopPropagation();
                 document.querySelectorAll('.message').forEach(m => m.classList.remove('active-touch'));
                 div.classList.add('active-touch');
+                positionMsgActions(div);
             });
 
             box.scrollTop = box.scrollHeight;
@@ -3592,6 +3638,15 @@
         function votePoll(msgId, optionIdx) {
             socket.emit('vote_poll', { msg_id: msgId, option_idx: optionIdx, user: currentUser });
         }
+        window.addEventListener('resize', () => {
+            document.querySelectorAll('.message:hover, .message.active-touch').forEach(m => positionMsgActions(m));
+        });
+        document.addEventListener('scroll', (e) => {
+            if (e.target && e.target.id === 'messages') {
+                document.querySelectorAll('.message:hover, .message.active-touch').forEach(m => positionMsgActions(m));
+            }
+        }, true);
+
 </script>
 </body>
 </html>
